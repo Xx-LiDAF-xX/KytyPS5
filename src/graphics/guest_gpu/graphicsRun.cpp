@@ -233,6 +233,7 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	const bool had_draws = m_draws_in_batch != 0;
 	ClearBatchState();
 	if (!GetScheduler().Active()) {
 		return;
@@ -241,7 +242,11 @@ void CommandProcessor::BufferFlush() {
 		m_renderer.GetRenderExecutor().FlushMdi(CurrentBuffer());
 	}
 	m_renderer.GetTextureCache().ProcessDownloadImages();
+	if (had_draws) {
+		(void)m_renderer.GetBufferCache().StageAsyncWritebacks();
+	}
 	GetScheduler().Flush();
+	GetScheduler().PopPendingOperations();
 	// Harvest completed occlusion dumps without stalling intermediate flushes.
 	m_renderer.GetOcclusionQueries().Publish(false);
 }
@@ -881,16 +886,17 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 	}
 }
 
-// Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
+// --flush-draws submits the recorded work every N draws instead of recording a full buffer.
 void CommandProcessor::CountDraw() {
-	if (m_flush_draws == 0) {
-		return;
+	if (m_flush_draws != 0) {
+		if (m_draws >= m_flush_draws) {
+			m_renderer.GetTextureCache().ProcessDownloadImages();
+			GetScheduler().Flush();
+			GetScheduler().PopPendingOperations();
+			m_draws = 0;
+		}
+		m_draws++;
 	}
-	if (m_draws == m_flush_draws) {
-		GetScheduler().Flush();
-		m_draws = 0;
-	}
-	m_draws++;
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
@@ -1148,10 +1154,13 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 }
 
 void CommandProcessor::WriteBackImages() {
-	// GPU-written images are copied back without holding any signal: a held signal exposes the host
-	// GPU's speed. Guest accesses to them wait for the copies.
-	if (m_renderer.GetTextureCache().WriteBackImages()) {
+	// GPU-written images and contended buffers are copied back without holding any signal: a held
+	// signal exposes the host GPU's speed. Guest accesses to them wait for the copies.
+	const bool images  = m_renderer.GetTextureCache().WriteBackImages();
+	const bool buffers = m_renderer.GetBufferCache().StageAsyncWritebacks();
+	if (images || buffers) {
 		GetScheduler().Flush();
+		GetScheduler().PopPendingOperations();
 	}
 }
 
@@ -1240,11 +1249,13 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	ClearBatchState();
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushMdi(command);
-	m_renderer.GetOcclusionQueries().Publish(true);
+	m_renderer.GetOcclusionQueries().Publish(false);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
+	(void)m_renderer.GetBufferCache().StageAsyncWritebacks();
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
 	GetScheduler().Flush();
+	GetScheduler().PopPendingOperations();
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
@@ -1252,9 +1263,11 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushMdi(command);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	(void)m_renderer.GetBufferCache().StageAsyncWritebacks();
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
+	GetScheduler().PopPendingOperations();
 }
 
 bool GuestGpu::IsGpuThread() noexcept {

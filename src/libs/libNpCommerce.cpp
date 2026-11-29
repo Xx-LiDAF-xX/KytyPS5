@@ -50,6 +50,8 @@ static_assert(sizeof(CommerceDialogResult) == 48 && offsetof(CommerceDialogResul
 
 static int                  g_commerce_status = COMMERCE_STATUS_NONE;
 static CommerceDialogResult g_commerce_result {};
+static bool                 g_ps_store_icon_visible = false;
+static int                  g_ps_store_icon_pos     = 0;
 
 static int KYTY_SYSV_ABI NpCommerceDialogInitialize() {
 	PRINT_NAME();
@@ -113,12 +115,32 @@ static int KYTY_SYSV_ABI NpCommerceDialogUpdateStatus() {
 	return g_commerce_status;
 }
 
+static int KYTY_SYSV_ABI NpCommerceShowPsStoreIcon(int pos) {
+	PRINT_NAME();
+
+	if (pos < 0 || pos > 2) {
+		return COMMERCE_ERROR_PARAM_INVALID;
+	}
+	g_ps_store_icon_visible = true;
+	g_ps_store_icon_pos     = pos;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI NpCommerceHidePsStoreIcon() {
+	PRINT_NAME();
+
+	g_ps_store_icon_visible = false;
+	return OK;
+}
+
 LIB_DEFINE(InitNet_1_NpCommerce) {
 	LIB_FUNC("0aR2aWmQal4", NpCommerceDialogInitialize);
 	LIB_FUNC("m-I92Ab50W8", NpCommerceDialogTerminate);
 	LIB_FUNC("DfSCDRA3EjY", NpCommerceDialogOpen);
 	LIB_FUNC("r42bWcQbtZY", NpCommerceDialogGetResult);
 	LIB_FUNC("LR5cwFMMCVE", NpCommerceDialogUpdateStatus);
+	LIB_FUNC("DHmwsa6S8Tc", NpCommerceShowPsStoreIcon);
+	LIB_FUNC("dsqCVsNM0Zg", NpCommerceHidePsStoreIcon);
 }
 
 } // namespace LibNpCommerce

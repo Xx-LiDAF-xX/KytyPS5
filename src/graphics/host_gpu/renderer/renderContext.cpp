@@ -67,8 +67,8 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
-	// The access retries once the image write-backs over its page land.
-	if (WaitWriteBacks(fault_vaddr, fault_size)) {
+	// The access retries once the image or buffer write-backs over its page land.
+	if (WaitWriteBacks(fault_vaddr, fault_size) && access != PageFaultAccess::Write) {
 		return true;
 	}
 	if (access == PageFaultAccess::Write) {
@@ -85,15 +85,20 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 }
 
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
-	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
+	const auto tick =
+	    std::max(m_texture_cache.WriteBackTick(vaddr, size), m_buffer_cache.WriteBackTick(vaddr, size));
 	if (tick == 0) {
 		return false;
 	}
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
-	} else if (tick == m_command_scheduler.CurrentTick()) {
-		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+	} else if (tick >= m_command_scheduler.CurrentTick()) {
+		GetGpu().SendCommandSync([this, tick] {
+			if (tick >= m_command_scheduler.CurrentTick()) {
+				m_command_scheduler.Flush();
+			}
+		});
 	}
 	m_command_scheduler.WaitPriorityOperations(tick);
 	return true;
@@ -144,6 +149,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_buffer_cache.UnmapMemory(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);

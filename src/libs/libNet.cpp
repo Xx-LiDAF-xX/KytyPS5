@@ -45,6 +45,9 @@ void InitNet_1_NpTrophy2(Loader::SymbolDatabase* s);
 namespace LibNpUniversalDataSystem {
 void InitNet_1_NpUniversalDataSystem(Loader::SymbolDatabase* s);
 }
+namespace LibNpUtility {
+void InitNet_1_NpUtility(Loader::SymbolDatabase* s);
+}
 namespace LibNpWebApi2 {
 void InitNet_1_NpWebApi2(Loader::SymbolDatabase* s);
 }
@@ -214,8 +217,16 @@ int KYTY_SYSV_ABI NetEpollWait(int eid, Net::NetEpollEvent* events, int maxevent
 	return FinishSocketCall(Net::EpollWait(eid, events, maxevents, timeout));
 }
 
+int KYTY_SYSV_ABI NetEpollAbort(int eid, int flags) {
+	return FinishSocketCall(Net::EpollAbort(eid, flags));
+}
+
 int KYTY_SYSV_ABI NetEpollDestroy(int eid) {
 	return FinishSocketCall(Net::EpollDestroy(eid));
+}
+
+int KYTY_SYSV_ABI NetSocketAbort(int s, int flags) {
+	return FinishSocketCall(Net::SocketAbort(s, flags));
 }
 
 int KYTY_SYSV_ABI NetSocketClose(int s) {
@@ -297,10 +308,12 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("SF47kB2MNTo", LibNet::NetEpollCreate);
 	LIB_FUNC("ZVw46bsasAk", LibNet::NetEpollControl);
 	LIB_FUNC("drjIbDbA7UQ", LibNet::NetEpollWait);
+	LIB_FUNC("w21YgGGNtBk", LibNet::NetEpollAbort);
 	LIB_FUNC("Inp1lfL+Jdw", LibNet::NetEpollDestroy);
 	LIB_FUNC("kOj1HiAGE54", LibNet::NetListen);
 	LIB_FUNC("TSM6whtekok", LibNet::NetShutdown);
 	LIB_FUNC("Q4qBuN-c0ZM", LibNet::NetSocket);
+	LIB_FUNC("zJGf8xjFnQE", LibNet::NetSocketAbort);
 	LIB_FUNC("45ggEzakPJQ", LibNet::NetSocketClose);
 	LIB_FUNC("xphrZusl78E", LibNet::NetGetsockopt);
 	LIB_FUNC("2mKX2Spso7I", LibNet::NetSetsockopt);
@@ -325,6 +338,7 @@ namespace Ssl = Network::Ssl;
 LIB_DEFINE(InitNet_1_Ssl) {
 	LIB_FUNC("hdpVEUDFW3s", Ssl::SslInit);
 	LIB_FUNC("0K1yQ6Lv-Yc", Ssl::SslTerm);
+	LIB_FUNC("viRXSHZYd0c", Ssl::SslClose);
 	LIB_FUNC("TDfQqO-gMbY", Ssl::SslGetCaCerts);
 	LIB_FUNC("qIvLs0gYxi0", Ssl::SslFreeCaCerts);
 	LIB_FUNC("-PoIzr3PEk0", Ssl::SslGetMemoryPoolStats);
@@ -385,6 +399,7 @@ LIB_DEFINE(InitNet_1_NpManager) {
 	LIB_FUNC("KfGZg2y73oM", NpManager::NpCheckNpReachability);
 	LIB_FUNC("uqcPJLWL08M", NpManager::NpPollAsync);
 	LIB_FUNC("O80NrhUOPGY", NpManager::NpCheckPremium);
+	LIB_FUNC("P6piso307SE", NpManager::NpNotifyPremiumFeature);
 	LIB_FUNC("eQH7nWPcAgc", NpManager::NpGetState);
 	LIB_FUNC("e-ZuhGEoeC4", NpManager::NpGetNpReachabilityState);
 	LIB_FUNC("Oad3rvY-NJQ", NpManager::NpHasSignedUp);
@@ -712,6 +727,7 @@ LIB_DEFINE(InitNet_1) {
 	LibNpAuth::InitNet_1_NpAuth(s);
 	LibNpTrophy2::InitNet_1_NpTrophy2(s);
 	LibNpUniversalDataSystem::InitNet_1_NpUniversalDataSystem(s);
+	LibNpUtility::InitNet_1_NpUtility(s);
 	LibNpGameIntent::InitNet_1_NpGameIntent(s);
 	LibNpWebApi2::InitNet_1_NpWebApi2(s);
 	LibGameUpdate::InitNet_1_GameUpdate(s);

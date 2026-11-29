@@ -77,7 +77,7 @@ private:
 		int                                 event_id = 0;
 	};
 
-	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
+	// Waits for the image or buffer write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;

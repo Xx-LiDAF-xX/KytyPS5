@@ -1638,6 +1638,10 @@ void TextureCache::CommitGpuWrite(ImageId id, Image& image) {
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
+	if (!image.depth_id && image.info.data.size <= 256 * 1024 &&
+	    m_async_readback_ranges.Intersects(image.info.data.address, image.info.data.size)) {
+		m_download_images.insert(id);
+	}
 	QueueReadTrack(id, image);
 }
 
@@ -1969,18 +1973,22 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
-	// With storage readback, guest accesses to its pages wait until the stored data lands.
-	if (m_readback_storage_images) {
+	// With storage or adaptive async readback, guest accesses to its pages wait until the stored
+	// data lands.
+	const bool trapped = m_readback_storage_images ||
+	                     (range.size <= 256 * 1024 &&
+	                      m_async_readback_ranges.Intersects(range.address, range.size));
+	if (trapped) {
 		m_pending_read_track.erase(id);
 		UntrackImageRead(id);
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
+			m_write_back_count.fetch_add(1, std::memory_order_release);
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
-	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, trapped] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
 		if (trapped) {
@@ -1988,13 +1996,14 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
+			m_write_back_count.fetch_sub(1, std::memory_order_release);
 		}
 	});
 	return true;
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images) {
+	if (m_write_back_count.load(std::memory_order_acquire) == 0) {
 		return 0;
 	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -2164,7 +2173,9 @@ bool TextureCache::MaterializeReadTracked(uint64_t address, uint64_t size,
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     address, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, page_begin, page_end, is_covered] {
+	const bool from_cpu = !GuestGpu::IsGpuThread();
+	m_scheduler.Context().GetGpu().SendCommandSync([this, page_begin, page_end, is_covered,
+	                                                skip_covered, from_cpu] {
 		struct PendingDownload {
 			ImageId                id;
 			GuestRange             range;
@@ -2214,6 +2225,10 @@ bool TextureCache::MaterializeReadTracked(uint64_t address, uint64_t size,
 						    vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
 						    nullptr);
 						pending.push_back({id, range, std::move(download)});
+						if (from_cpu && !skip_covered.Valid() && range.size <= 256 * 1024) {
+							m_async_readback_ranges.Add(range.address, range.size);
+							m_has_async_readbacks.store(true, std::memory_order_relaxed);
+						}
 						m_pending_read_track.erase(id);
 						m_download_images.erase(id);
 						continue;
@@ -2336,6 +2351,8 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	m_async_readback_ranges.Subtract(address, size);
+	m_has_async_readbacks.store(!m_async_readback_ranges.Empty(), std::memory_order_relaxed);
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
@@ -2412,14 +2429,37 @@ void TextureCache::RunGarbageCollector() {
 }
 
 void TextureCache::ProcessDownloadImages() {
-	if (!m_readback_linear_images && !m_readback_tiled_images) {
+	if (!m_readback_linear_images && !m_readback_tiled_images &&
+	    !m_has_async_readbacks.load(std::memory_order_relaxed)) {
 		return;
 	}
-	(void)DownloadQueuedImages();
+	std::scoped_lock lock {m_lock};
+	for (auto it = m_download_images.begin(); it != m_download_images.end();) {
+		const auto  id    = *it;
+		const auto& image = m_slot_images[id];
+		if (!image.IsGpuModified()) {
+			it = m_download_images.erase(it);
+			continue;
+		}
+		const bool is_linear = image.info.tile_mode == Prospero::TileMode::kLinear;
+		const bool match     = (is_linear && m_readback_linear_images) ||
+		                       (!is_linear && m_readback_tiled_images) ||
+		                       (image.info.data.size <= 256 * 1024 &&
+		                        m_async_readback_ranges.Intersects(image.info.data.address,
+		                                                           image.info.data.size));
+		if (!match) {
+			++it;
+			continue;
+		}
+		(void)DownloadImageMemory(id);
+		it = m_download_images.erase(it);
+	}
 }
 
 bool TextureCache::WriteBackImages() {
-	const bool downloaded = m_readback_storage_images && DownloadQueuedImages();
+	const bool downloaded =
+	    (m_readback_storage_images || m_has_async_readbacks.load(std::memory_order_relaxed)) &&
+	    DownloadQueuedImages();
 	ArmPendingReadWatchers();
 	return downloaded;
 }

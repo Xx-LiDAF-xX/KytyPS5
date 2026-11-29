@@ -299,6 +299,46 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteHandle(int lib_ctx_id, int hand
 	return 0;
 }
 
+struct NpWebApi2PushEventPushContextId {
+	char uuid[37];
+};
+
+static_assert(sizeof(NpWebApi2PushEventPushContextId) == 37);
+
+static int KYTY_SYSV_ABI
+NpWebApi2PushEventCreatePushContext(int                              user_context_id,
+                                    NpWebApi2PushEventPushContextId* push_context_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
+
+	if (user_context_id <= 0 || push_context_id == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	static uint64_t   next_push_context_seq = 0;
+	std::lock_guard   lock(g_np_webapi2_context_mutex);
+	const uint64_t    seq = ++next_push_context_seq;
+	std::snprintf(push_context_id->uuid, sizeof(push_context_id->uuid),
+	              "00000000-0000-4000-8000-%012" PRIx64, seq & 0xffffffffffffull);
+	return OK;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2PushEventStartPushContextCallback(
+    int user_context_id, const NpWebApi2PushEventPushContextId* push_context_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
+
+	if (user_context_id <= 0 || push_context_id == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	return OK;
+}
+
 static int KYTY_SYSV_ABI NpWebApi2PushEventDeletePushContext(int         user_context_id,
                                                              const void* push_context_id) {
 	PRINT_NAME();
@@ -306,7 +346,11 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeletePushContext(int         user_co
 	LOGF("\t user_context_id = %d\n", user_context_id);
 	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
 
-	return 0;
+	if (user_context_id <= 0 || push_context_id == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	return OK;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2PushEventCreateFilter(int lib_ctx_id, int handle_id,
@@ -361,6 +405,40 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterCallback(int user_context_i
 	return 0;
 }
 
+static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterPushContextCallback(int   user_context_id,
+                                                                       int   filter_id,
+                                                                       void* callback,
+                                                                       void* user_arg) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t filter_id       = %d\n", filter_id);
+	LOGF("\t callback        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(callback));
+	LOGF("\t user_arg        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
+
+	if (user_context_id <= 0 || filter_id <= 0 || callback == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	static int      push_context_callback_id = 0;
+	std::lock_guard lock(g_np_webapi2_context_mutex);
+	return ++push_context_callback_id;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterPushContextCallback(int user_context_id,
+                                                                         int callback_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t callback_id     = %d\n", callback_id);
+
+	if (user_context_id <= 0 || callback_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	return OK;
+}
+
 static void KYTY_SYSV_ABI NpWebApi2CheckTimeout() {
 	// Timeout processing is an internal maintenance tick in Prospero. Requests
 	// complete synchronously in this implementation, so there is no pending
@@ -394,11 +472,15 @@ LIB_DEFINE(InitNet_1_NpWebApi2) {
 	LIB_FUNC("HwP3aM+c85c", LibNpWebApi2::NpWebApi2GetHttpResponseHeaderValueLength);
 	LIB_FUNC("hksbskNToEA", LibNpWebApi2::NpWebApi2GetHttpResponseHeaderValue);
 	LIB_FUNC("fIATVMo4Y1w", LibNpWebApi2::NpWebApi2PushEventDeleteHandle);
+	LIB_FUNC("NNVf18SlbT8", LibNpWebApi2::NpWebApi2PushEventCreatePushContext);
+	LIB_FUNC("AAj9X+4aGYA", LibNpWebApi2::NpWebApi2PushEventStartPushContextCallback);
 	LIB_FUNC("QafxeZM3WK4", LibNpWebApi2::NpWebApi2PushEventDeletePushContext);
 	LIB_FUNC("MsaFhR+lPE4", LibNpWebApi2::NpWebApi2PushEventCreateFilter);
 	LIB_FUNC("fY3QqeNkF8k", LibNpWebApi2::NpWebApi2PushEventRegisterCallback);
 	LIB_FUNC("KJdPcOGmK58", LibNpWebApi2::NpWebApi2PushEventDeleteFilter);
 	LIB_FUNC("hOnIlcGrO6g", LibNpWebApi2::NpWebApi2PushEventUnregisterCallback);
+	LIB_FUNC("lxtHJMwBsaU", LibNpWebApi2::NpWebApi2PushEventRegisterPushContextCallback);
+	LIB_FUNC("PmyrbbJSFz0", LibNpWebApi2::NpWebApi2PushEventUnregisterPushContextCallback);
 	LIB_FUNC("3Tt9zL3tkoc", LibNpWebApi2::NpWebApi2CheckTimeout);
 	LIB_FUNC("bEvXpcEk200", LibNpWebApi2::NpWebApi2Terminate);
 }

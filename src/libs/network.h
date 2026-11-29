@@ -86,8 +86,10 @@ int KYTY_SYSV_ABI         NetGetSockInfo(int s, void* info, int n, int flags);
 int KYTY_SYSV_ABI         EpollCreate(const char* name, int flags);
 int KYTY_SYSV_ABI         EpollControl(int eid, int op, int id, const NetEpollEvent* event);
 int KYTY_SYSV_ABI         EpollWait(int eid, NetEpollEvent* events, int maxevents, int timeout);
+int KYTY_SYSV_ABI         EpollAbort(int eid, int flags);
 int KYTY_SYSV_ABI         EpollDestroy(int eid);
 bool KYTY_SYSV_ABI        IsSocket(int s);
+int KYTY_SYSV_ABI         SocketAbort(int s, int flags);
 int KYTY_SYSV_ABI         SocketClose(int s);
 int KYTY_SYSV_ABI         Socket(int family, int type, int protocol);
 int KYTY_SYSV_ABI         Bind(int s, const void* addr, uint32_t addrlen);
@@ -114,6 +116,7 @@ namespace Ssl {
 
 int KYTY_SYSV_ABI SslInit(uint64_t pool_size);
 int KYTY_SYSV_ABI SslTerm(int ssl_ctx_id);
+int KYTY_SYSV_ABI SslClose(int ssl_id);
 int KYTY_SYSV_ABI SslGetCaCerts(int ssl_ctx_id, void* ca_certs);
 int KYTY_SYSV_ABI SslFreeCaCerts(int ssl_ctx_id, void* ca_certs);
 int KYTY_SYSV_ABI SslGetMemoryPoolStats(int ssl_ctx_id, Net::NetMemoryPoolStats* stats);
@@ -245,6 +248,7 @@ int KYTY_SYSV_ABI  NpCheckNpReachability(int req_id, int user_id);
 int KYTY_SYSV_ABI  NpPollAsync(int req_id, int* result);
 int KYTY_SYSV_ABI  NpCheckPremium(int req_id, const NpCheckPremiumParameter* param,
                                   NpCheckPremiumResult* result);
+int KYTY_SYSV_ABI  NpNotifyPremiumFeature(const NpCheckPremiumParameter* param);
 int KYTY_SYSV_ABI  NpGetState(int user_id, uint32_t* state);
 int KYTY_SYSV_ABI  NpGetNpReachabilityState(int user_id, uint32_t* state);
 int KYTY_SYSV_ABI  NpHasSignedUp(int user_id, bool* has_signed_up);

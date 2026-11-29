@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <span>
@@ -57,6 +58,9 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	void                   UnmapMemory(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     StageAsyncWritebacks();
+	[[nodiscard]] uint64_t WriteBackTick(uint64_t vaddr, uint64_t size);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -153,8 +157,14 @@ private:
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
+	struct WriteBack {
+		RangeSet pages;
+		uint64_t tick = 0;
+	};
+
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
+	PageManager&                                      m_page_manager;
 	FaultManager                                      m_fault_manager;
 	Buffer                                            m_gds_buffer;
 	Buffer                                            m_bda_pagetable_buffer;
@@ -163,6 +173,10 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	RangeSet                                          m_async_writeback_ranges;
+	std::atomic<uint64_t>                             m_write_back_count {0};
+	std::mutex                                        m_write_back_mutex;
+	std::deque<WriteBack>                             m_write_backs;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

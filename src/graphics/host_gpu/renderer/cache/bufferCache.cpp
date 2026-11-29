@@ -248,7 +248,8 @@ uint64_t CalculateStreamBufferSize(const GraphicContext& graphics) {
 
 BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                          PageManager& page_manager, TextureCache& texture_cache)
-    : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
+    : m_graphics(graphics), m_scheduler(scheduler), m_page_manager(page_manager),
+      m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
@@ -309,7 +310,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	const bool caller_gpu_thread = GuestGpu::IsGpuThread();
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, caller_gpu_thread] {
+		if (!CommandScheduler::InDeferredOperation()) {
+			m_scheduler.PopPendingOperations();
+		}
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
@@ -322,6 +327,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 			                          buffer.CpuAddress() + buffer.Size());
+			if (!caller_gpu_thread && !m_texture_cache.IsMeta(vaddr)) {
+				const auto async_begin =
+				    std::max(Common::AlignDown(vaddr, CACHING_PAGESIZE), buffer.CpuAddress());
+				const auto async_end =
+				    std::min(Common::AlignUp(vaddr + size, CACHING_PAGESIZE),
+				             buffer.CpuAddress() + buffer.Size());
+				if (async_begin < async_end) {
+					m_async_writeback_ranges.Add(async_begin, async_end - async_begin);
+				}
+			}
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
@@ -742,7 +757,7 @@ void BufferCache::RunGarbageCollector() {
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
-		if (dirty && !aggressive) {
+		if ((dirty && !aggressive) || WriteBackTick(buffer.CpuAddress(), buffer.Size()) != 0) {
 			return false;
 		}
 		if (dirty) {
@@ -820,6 +835,166 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		});
 	});
 	UploadCopies(uploads, copies, total_size);
+}
+
+void BufferCache::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	m_async_writeback_ranges.Subtract(vaddr, size);
+}
+
+uint64_t BufferCache::WriteBackTick(uint64_t vaddr, uint64_t size) {
+	if (m_write_back_count.load(std::memory_order_acquire) == 0 ||
+	    !GuestRange {vaddr, size}.Valid()) {
+		return 0;
+	}
+	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	uint64_t   tick  = 0;
+
+	std::scoped_lock lock {m_write_back_mutex};
+	for (const auto& write_back: m_write_backs) {
+		if (write_back.pages.Intersects(begin, end - begin)) {
+			tick = std::max(tick, write_back.tick);
+		}
+	}
+	return tick;
+}
+
+bool BufferCache::StageAsyncWritebacks() {
+	if (m_async_writeback_ranges.Empty() || m_gpu_modified_ranges.Empty() ||
+	    !m_scheduler.Active()) {
+		return false;
+	}
+
+	struct CopyItem {
+		BufferId id;
+		uint64_t guest_addr = 0;
+		uint64_t src_offset = 0;
+		uint64_t dst_offset = 0;
+		uint64_t size       = 0;
+	};
+	std::vector<CopyItem> items;
+	RangeSet              copied_ranges;
+	RangeSet              candidate_pages;
+	uint64_t              total_size = 0;
+
+	m_async_writeback_ranges.ForEach([&](uint64_t win_begin, uint64_t win_end) {
+		m_gpu_modified_ranges.ForEachInRange(
+		    win_begin, win_end - win_begin, [&](uint64_t begin, uint64_t end) {
+			    auto it = m_buffers.upper_bound(begin);
+			    if (it != m_buffers.begin()) {
+				    --it;
+			    }
+			    for (; it != m_buffers.end() && it->first < end; ++it) {
+				    const auto& buffer    = m_slot_buffers[it->second];
+				    const auto  seg_begin = std::max(begin, buffer.CpuAddress());
+				    const auto  seg_end   = std::min(end, buffer.CpuAddress() + buffer.Size());
+				    if (seg_begin >= seg_end || m_texture_cache.IsMeta(seg_begin)) {
+					    continue;
+				    }
+				    const auto seg_size = seg_end - seg_begin;
+				    items.push_back({it->second, seg_begin, seg_begin - buffer.CpuAddress(),
+				                     total_size, seg_size});
+				    copied_ranges.Add(seg_begin, seg_size);
+				    const auto p0 = Common::AlignDown(seg_begin, TRACKER_PAGE_SIZE);
+				    const auto p1 = Common::AlignUp(seg_end, TRACKER_PAGE_SIZE);
+				    candidate_pages.Add(p0, p1 - p0);
+				    total_size += Common::AlignUp(seg_size, 64);
+			    }
+		    });
+	});
+
+	if (items.empty()) {
+		return false;
+	}
+
+	copied_ranges.ForEach([this](uint64_t begin, uint64_t end) {
+		m_gpu_modified_ranges.Subtract(begin, end - begin);
+		ForgetColorMetadataChecks(begin, end - begin);
+	});
+
+	RangeSet watched_pages;
+	candidate_pages.ForEach([this, &watched_pages](uint64_t begin, uint64_t end) {
+		for (uint64_t page = begin; page < end; page += TRACKER_PAGE_SIZE) {
+			if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+			    m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+				watched_pages.Add(page, TRACKER_PAGE_SIZE);
+			}
+		}
+	});
+
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	auto download = m_download_buffer.MapDownload(total_size, 64);
+
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	const vk::MemoryBarrier before {
+	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
+	                       nullptr);
+
+	std::vector<vk::BufferCopy> copies;
+	for (size_t i = 0; i < items.size();) {
+		const auto id = items[i].id;
+		copies.clear();
+		for (; i < items.size() && items[i].id == id; ++i) {
+			copies.emplace_back(items[i].src_offset, download.offset + items[i].dst_offset,
+			                    items[i].size);
+		}
+		native.copyBuffer(m_slot_buffers[id].Handle(), download.buffer->Handle(),
+		                  static_cast<uint32_t>(copies.size()), copies.data());
+	}
+
+	vk::BufferMemoryBarrier after {};
+	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.buffer              = download.buffer->Handle();
+	after.offset              = download.offset;
+	after.size                = total_size;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+
+	const bool has_watched_pages = !watched_pages.Empty();
+	if (has_watched_pages) {
+		watched_pages.ForEach([this](uint64_t begin, uint64_t end) {
+			m_page_manager.UpdatePageWatchers<true, true>(begin, end - begin);
+			m_memory_tracker.UnmarkRegionAsGpuModified(begin, end - begin);
+		});
+		std::scoped_lock lock {m_write_back_mutex};
+		m_write_backs.push_back({std::move(watched_pages), m_scheduler.CurrentTick()});
+		m_write_back_count.fetch_add(1, std::memory_order_release);
+	}
+
+	m_scheduler.DeferPriorityOperation(
+	    [this, total_size, has_watched_pages, items = std::move(items),
+	     download = std::move(download)] {
+		    download.buffer->Invalidate(download.offset, total_size);
+		    for (const auto& item: items) {
+			    (void)Libs::LibKernel::Memory::TryWriteBacking(
+			        item.guest_addr, download.mapped + item.dst_offset, item.size);
+		    }
+		    if (has_watched_pages) {
+			    RangeSet pages;
+			    {
+				    std::scoped_lock lock {m_write_back_mutex};
+				    EXIT_IF(m_write_backs.empty());
+				    pages = m_write_backs.front().pages;
+			    }
+			    pages.ForEach([this](uint64_t begin, uint64_t end) {
+				    m_page_manager.UpdatePageWatchers<false, true>(begin, end - begin);
+			    });
+			    std::scoped_lock lock {m_write_back_mutex};
+			    m_write_backs.pop_front();
+			    m_write_back_count.fetch_sub(1, std::memory_order_release);
+		    }
+	    });
+	return true;
 }
 
 } // namespace Libs::Graphics

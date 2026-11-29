@@ -547,8 +547,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			if (entry.epoch == texture_cache.ResolveEpoch()) {
 				if (auto* cached = texture_cache.m_slot_images.try_get(entry.image_id);
 				    cached != nullptr && cached->registered && !cached->depth_id &&
-				    !cached->binding.needs_rebind) {
-					cached->tick_accessed_last = texture_cache.m_gc_tick;
+				    !cached->binding.needs_rebind &&
+				    m_context.GetResolveCache().Reuse(entry.image_id, entry.desc.stamp)) {
 					texture_cache.TouchImage(*cached);
 					return {entry.image_id, nullptr, entry.desc};
 				}
@@ -728,7 +728,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
-	if (cacheable && !stencil_association) {
+	if (cacheable && !stencil_association && desc.stamp.epoch != 0) {
 		auto& entry        = m_resolved_texture_cache[cache_slot];
 		entry.epoch        = texture_cache.ResolveEpoch();
 		entry.resource_key = resource_key;

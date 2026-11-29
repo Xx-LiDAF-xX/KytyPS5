@@ -7,6 +7,7 @@
 #include "common/slotVector.h"
 #include "common/smallVector.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
@@ -292,7 +293,10 @@ private:
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
 	std::unordered_set<ImageId>                       m_pending_read_track;
+	RangeSet                                          m_async_readback_ranges;
+	std::atomic<bool>                                 m_has_async_readbacks {false};
 	std::atomic<uint64_t>                             m_read_tracked_count {0};
+	std::atomic<uint64_t>                             m_write_back_count {0};
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;

@@ -47,6 +47,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("w1KFAHVqpaU", AgcCbBranch);
 	LIB_FUNC("uZW-mqsxkrM", AgcCbBranchGetSize);
 	LIB_FUNC("7Wa3aeJgeVU", AgcBranchPatchSetThenTarget);
+	LIB_FUNC("xb8VgcXQhvI", AgcBranchPatchSetThenTarget); // sceAgcBranchPatchSetThenTarget (SDK 1.00)
 	LIB_FUNC("n2fD4A+pb+g", AgcCbSetShRegisterRangeDirect);
 	LIB_FUNC("bxGoVxpdSPQ", AgcCbSetShRegisterRangeDirectGetSize);
 	LIB_FUNC("MDLD5Ly94Xk", AgcCbSetUcRegisterRangeDirect);

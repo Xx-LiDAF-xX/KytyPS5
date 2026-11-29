@@ -217,6 +217,11 @@ struct BufferCacheTestAccess {
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
   }
+
+  static bool WriteBacksPending(BufferCache &cache) {
+    std::scoped_lock lock{cache.m_write_back_mutex};
+    return !cache.m_write_backs.empty();
+  }
 };
 
 // Counts the vkCmdPipelineBarrier and vkCmdCopyBuffer calls recorded while it lives, and the
@@ -4374,18 +4379,18 @@ public:
             "unmap returned before an earlier guest-memory callback");
 
     constexpr uintptr_t fault_base = 0x0000000200500000ull;
-    constexpr uint64_t fault_size = 0x40000;
+    constexpr uint64_t fault_size = 0x80000;
     int64_t fault_direct_offset = -1;
     Require("GpuCommandLane", "processor fault direct allocation",
             Libs::LibKernel::Memory::KernelAllocateDirectMemory(
                 0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
-                fault_size, fault_size, 0, &fault_direct_offset) == 0,
+                fault_size, 0x40000, 0, &fault_direct_offset) == 0,
             "processor-fault direct-memory allocation failed");
     void *fault_memory = reinterpret_cast<void *>(fault_base);
     Require("GpuCommandLane", "processor fault direct mapping",
             Libs::LibKernel::Memory::KernelMapDirectMemory(
                 &fault_memory, fault_size, 0x3, 0x10, fault_direct_offset,
-                fault_size) == 0,
+                0x40000) == 0,
             "processor-fault fixed direct-memory mapping failed");
     Require("GpuCommandLane", "processor fault allocation",
             fault_memory == reinterpret_cast<void *>(fault_base),
@@ -5160,6 +5165,311 @@ public:
       std::memcpy(suspended.data(),
                   reinterpret_cast<const void *>(suspended_address),
                   sizeof(suspended));
+      {
+        // Case A: adaptive async buffer writeback and single-fault sibling write.
+        constexpr uint64_t async_buf_addr = fault_base + 0x40000;
+        constexpr uint64_t async_buf_sibling = async_buf_addr + 0x800;
+        constexpr uint32_t first_buf_word = 0x11223344u;
+        constexpr uint32_t second_buf_word = 0x55667788u;
+        constexpr uint32_t sibling_patch = 0x99aabbccu;
+        constexpr uint32_t midframe_buf_word = 0xddeeff00u;
+        std::memset(reinterpret_cast<void *>(async_buf_addr), 0x22, 0x4000);
+        auto &buffer_cache = resources.GetBufferCache();
+        gpu.SendCommandSync([&] {
+          (void)buffer_cache.ObtainBuffer(async_buf_addr, 0x1000, true, false);
+          buffer_cache.FillBuffer(async_buf_addr, sizeof(first_buf_word),
+                                  first_buf_word, false);
+          const uint64_t init_tick =
+              resources.GetCommandScheduler().CurrentTick();
+          resources.GetCommandScheduler().Flush();
+          resources.GetCommandScheduler().Wait(init_tick);
+        });
+        uint32_t first_buf_read = 0;
+        std::memcpy(&first_buf_read, reinterpret_cast<const void *>(async_buf_addr),
+                    sizeof(first_buf_read));
+        Require("GpuCommandLane", "adaptive async buffer enrollment read",
+                first_buf_read == first_buf_word,
+                "initial CPU read did not observe first GPU buffer fill");
+
+        std::binary_semaphore buf_parked{0};
+        bool buf_signalled = false;
+        bool buf_pending_ok = false;
+        gpu.SendCommandSync([&] {
+          auto buf_processor = std::make_unique<CommandProcessor>(context, 0);
+          buf_processor->BufferInit();
+          (void)buffer_cache.ObtainBuffer(async_buf_addr, sizeof(second_buf_word),
+                                          true, false);
+          buffer_cache.FillBuffer(async_buf_addr, sizeof(second_buf_word),
+                                  second_buf_word, false);
+          resources.GetCommandScheduler().DeferPriorityOperation(
+              [&] { buf_parked.acquire(); });
+          uint64_t buf_label = 0;
+          auto wb_pkt = make_interrupt_packet(2, 0, &buf_label, label_value, 0);
+          wb_pkt[1] |= (1u << 9u) << 12u;
+          Pm4Execution wb_exec;
+          buf_signalled = buf_processor->Process(wb_exec, wb_pkt) ==
+                              Pm4ProcessResult::Complete &&
+                          buf_label == label_value;
+          buf_pending_ok =
+              BufferCacheTestAccess::WriteBacksPending(buffer_cache) &&
+              buffer_cache.WriteBackTick(async_buf_addr, 1) > 0;
+        });
+        Common::DebugCounters::SetEnabled(true);
+        const auto buf_faults_before =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+        uint32_t second_buf_read = 0;
+        std::atomic<bool> buf_read_done{false};
+        std::atomic<bool> buf_write_done{false};
+        std::thread buf_reader([&] {
+          std::memcpy(&second_buf_read,
+                      reinterpret_cast<const void *>(async_buf_addr),
+                      sizeof(second_buf_read));
+          buf_read_done = true;
+        });
+        std::thread buf_writer([&] {
+          std::memcpy(reinterpret_cast<void *>(async_buf_sibling),
+                      &sibling_patch, sizeof(sibling_patch));
+          buf_write_done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool buf_waited = !buf_read_done && !buf_write_done;
+        buf_parked.release();
+        buf_reader.join();
+        buf_writer.join();
+        const auto buf_faults =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults) -
+            buf_faults_before;
+        Common::DebugCounters::SetEnabled(false);
+
+        uint32_t sibling_read_back = 0;
+        uint32_t post_write_buf_read = 0;
+        std::memcpy(&sibling_read_back,
+                    reinterpret_cast<const void *>(async_buf_sibling),
+                    sizeof(sibling_read_back));
+        std::memcpy(&post_write_buf_read,
+                    reinterpret_cast<const void *>(async_buf_addr),
+                    sizeof(post_write_buf_read));
+        Require("GpuCommandLane", "adaptive async buffer writeback and sibling write",
+                buf_signalled && buf_pending_ok && buf_waited &&
+                    second_buf_read == second_buf_word &&
+                    sibling_read_back == sibling_patch &&
+                    post_write_buf_read == second_buf_word &&
+                    buf_faults <= 4 &&
+                    !BufferCacheTestAccess::WriteBacksPending(buffer_cache) &&
+                    buffer_cache.WriteBackTick(async_buf_addr, 1) == 0,
+                "adaptive async buffer writeback failed ordering, coherency, or "
+                "single-fault invalidation");
+
+        bool idle_flush_kept = false;
+        uint64_t flush_tick = 0;
+        gpu.SendCommandSync([&] {
+          auto buf_processor = std::make_unique<CommandProcessor>(context, 0);
+          buf_processor->BufferInit();
+          (void)buffer_cache.ObtainBuffer(async_buf_addr, 0x1000, true, false);
+          buffer_cache.FillBuffer(async_buf_addr, sizeof(midframe_buf_word),
+                                  midframe_buf_word, false);
+          buf_processor->BufferFlush();
+          idle_flush_kept = buffer_cache.HasGpuDirtyBytes(
+              async_buf_addr, sizeof(midframe_buf_word));
+          (void)buffer_cache.ObtainBuffer(async_buf_addr, 0x1000, true, false);
+          buffer_cache.FillBuffer(async_buf_addr, sizeof(midframe_buf_word),
+                                  midframe_buf_word, false);
+          buf_processor->RecordDrawCall();
+          flush_tick = resources.GetCommandScheduler().CurrentTick();
+          buf_processor->BufferFlush();
+        });
+        resources.GetCommandScheduler().WaitPriorityOperations(flush_tick);
+        Common::DebugCounters::SetEnabled(true);
+        const auto midframe_faults_before =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+        uint32_t midframe_read = 0;
+        std::memcpy(&midframe_read,
+                    reinterpret_cast<const void *>(async_buf_addr),
+                    sizeof(midframe_read));
+        const auto midframe_faults =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults) -
+            midframe_faults_before;
+        Common::DebugCounters::SetEnabled(false);
+        Require("GpuCommandLane", "mid-frame BufferFlush async buffer writeback",
+                idle_flush_kept && midframe_read == midframe_buf_word &&
+                    midframe_faults == 0 &&
+                    !BufferCacheTestAccess::WriteBacksPending(buffer_cache),
+                "mid-frame BufferFlush did not respect draw gating or land "
+                "async buffer writeback before CPU read");
+
+        // Enrolled 16 KiB slice sub-pages and CPU write-merge faulted slices
+        // stage on draw-batch BufferFlush, while neighboring 16 KiB slices and
+        // GPU-thread ReadMemory slices stay unstaged.
+        constexpr uint64_t same_slice_subpage = async_buf_addr + 0x1000;
+        constexpr uint64_t neighbor_slice_addr = fault_base + 0x44000;
+        constexpr uint64_t gpu_read_buf_addr = fault_base + 0x50000;
+        constexpr uint64_t write_fault_buf_addr = fault_base + 0x60000;
+        constexpr uint32_t staged_word = 0xaabbccddu;
+        std::memset(reinterpret_cast<void *>(neighbor_slice_addr), 0x22, 0x4000);
+        std::memset(reinterpret_cast<void *>(gpu_read_buf_addr), 0x22, 0x20000);
+        gpu.SendCommandSync([&] {
+          (void)buffer_cache.ObtainBuffer(gpu_read_buf_addr, sizeof(uint32_t),
+                                          true, false);
+          buffer_cache.FillBuffer(gpu_read_buf_addr, sizeof(uint32_t),
+                                  0x2468ace0u, false);
+          const uint64_t t1 = resources.GetCommandScheduler().CurrentTick();
+          resources.GetCommandScheduler().Flush();
+          resources.GetCommandScheduler().Wait(t1);
+          buffer_cache.ReadMemory(gpu_read_buf_addr, sizeof(uint32_t), false);
+          (void)buffer_cache.ObtainBuffer(write_fault_buf_addr,
+                                          sizeof(uint32_t), true, false);
+          buffer_cache.FillBuffer(write_fault_buf_addr, sizeof(uint32_t),
+                                  0x12345678u, false);
+          const uint64_t t2 = resources.GetCommandScheduler().CurrentTick();
+          resources.GetCommandScheduler().Flush();
+          resources.GetCommandScheduler().Wait(t2);
+        });
+        constexpr uint32_t cpu_write_val = 0x87654321u;
+        std::memcpy(reinterpret_cast<void *>(write_fault_buf_addr),
+                    &cpu_write_val, sizeof(cpu_write_val));
+        bool same_slice_staged = false;
+        bool neighbor_kept = false;
+        bool gpu_read_kept = false;
+        bool write_fault_staged = false;
+        uint64_t wf_tick = 0;
+        gpu.SendCommandSync([&] {
+          auto buf_processor = std::make_unique<CommandProcessor>(context, 0);
+          buf_processor->BufferInit();
+          (void)buffer_cache.ObtainBuffer(same_slice_subpage, sizeof(uint32_t),
+                                          true, false);
+          buffer_cache.FillBuffer(same_slice_subpage, sizeof(uint32_t),
+                                  staged_word, false);
+          (void)buffer_cache.ObtainBuffer(neighbor_slice_addr, sizeof(uint32_t),
+                                          true, false);
+          buffer_cache.FillBuffer(neighbor_slice_addr, sizeof(uint32_t),
+                                  staged_word, false);
+          (void)buffer_cache.ObtainBuffer(gpu_read_buf_addr, sizeof(uint32_t),
+                                          true, false);
+          buffer_cache.FillBuffer(gpu_read_buf_addr, sizeof(uint32_t),
+                                  staged_word, false);
+          (void)buffer_cache.ObtainBuffer(write_fault_buf_addr,
+                                          sizeof(uint32_t), true, false);
+          buffer_cache.FillBuffer(write_fault_buf_addr, sizeof(uint32_t),
+                                  staged_word, false);
+          buf_processor->RecordDrawCall();
+          wf_tick = resources.GetCommandScheduler().CurrentTick();
+          buf_processor->BufferFlush();
+          same_slice_staged = !buffer_cache.HasGpuDirtyBytes(
+              same_slice_subpage, sizeof(uint32_t));
+          neighbor_kept = buffer_cache.HasGpuDirtyBytes(neighbor_slice_addr,
+                                                        sizeof(uint32_t));
+          gpu_read_kept = buffer_cache.HasGpuDirtyBytes(gpu_read_buf_addr,
+                                                        sizeof(uint32_t));
+          write_fault_staged = !buffer_cache.HasGpuDirtyBytes(
+              write_fault_buf_addr, sizeof(uint32_t));
+          buffer_cache.ReadMemory(neighbor_slice_addr, sizeof(uint32_t), false);
+          buffer_cache.ReadMemory(gpu_read_buf_addr, sizeof(uint32_t), false);
+        });
+        resources.GetCommandScheduler().WaitPriorityOperations(wf_tick);
+        uint32_t same_slice_read = 0;
+        uint32_t wf_read = 0;
+        std::memcpy(&same_slice_read,
+                    reinterpret_cast<const void *>(same_slice_subpage),
+                    sizeof(same_slice_read));
+        std::memcpy(&wf_read, reinterpret_cast<const void *>(write_fault_buf_addr),
+                    sizeof(wf_read));
+        Require("GpuCommandLane",
+                "16 KiB async buffer enrollment follows CPU fault contract",
+                same_slice_staged && neighbor_kept && gpu_read_kept &&
+                    write_fault_staged && same_slice_read == staged_word &&
+                    wf_read == staged_word,
+                "16 KiB async buffer enrollment violated slice, neighbor, "
+                "GPU-read, or CPU write-merge fault semantics");
+      }
+
+      {
+        // Case B: adaptive async small texture readback with opt-in flags off.
+        constexpr uint64_t adaptive_tex_addr = fault_base + 0x48000;
+        constexpr std::array<float, 4> texel2{4.0f, 5.0f, 6.0f, 1.0f};
+        constexpr auto written2 =
+            std::bit_cast<std::array<uint32_t, 4>>(texel2);
+        std::memset(reinterpret_cast<void *>(adaptive_tex_addr), 0x33, 0x4000);
+        bool first_no_pending_wb = false;
+        gpu.SendCommandSync([&] {
+          auto tex_processor = std::make_unique<CommandProcessor>(context, 0);
+          tex_processor->BufferInit();
+          TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
+          TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+          auto desc = MakeLinearDesc(
+              adaptive_tex_addr, 0, vk::Format::eR32G32B32A32Sfloat,
+              Prospero::BufferFormat::k32_32_32_32Float,
+              Prospero::ImageType::kColor2D, {8, 8, 1}, 1, 16, 1);
+          desc.type = TextureCache::BindingType::Storage;
+          desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          const auto image = texture_cache.FindImage(desc);
+          (void)texture_cache.FindTexture(image, desc);
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, resources.GetCommandScheduler().Current(), image,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+              vk::ClearValue{vk::ClearColorValue{texel}});
+          auto gl2_pkt = make_interrupt_packet(0, 0, nullptr, 0, 0);
+          gl2_pkt[1] |= (1u << 9u) << 12u;
+          Pm4Execution gl2_exec;
+          first_no_pending_wb =
+              tex_processor->Process(gl2_exec, gl2_pkt) ==
+                  Pm4ProcessResult::Complete &&
+              !TextureCacheTestAccess::WriteBacksPending(texture_cache);
+        });
+        std::array<uint32_t, 4> adaptive_first{};
+        std::memcpy(adaptive_first.data(),
+                    reinterpret_cast<const void *>(adaptive_tex_addr),
+                    sizeof(adaptive_first));
+        Require("GpuCommandLane", "adaptive async texture enrollment read",
+                first_no_pending_wb && adaptive_first == written,
+                "first small texture write did not enroll cleanly on CPU read");
+
+        bool adaptive_queued = false;
+        uint64_t adaptive_tex_tick = 0;
+        gpu.SendCommandSync([&] {
+          auto desc2 = MakeLinearDesc(
+              adaptive_tex_addr, 0, vk::Format::eR32G32B32A32Sfloat,
+              Prospero::BufferFormat::k32_32_32_32Float,
+              Prospero::ImageType::kColor2D, {8, 8, 1}, 1, 16, 1);
+          desc2.type = TextureCache::BindingType::Storage;
+          desc2.info.tile_mode = Prospero::TileMode::kRenderTarget;
+          desc2.info.pitch = 0;
+          desc2.info.UpdateSize();
+          desc2.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          const auto adaptive_img2 = texture_cache.FindImage(desc2);
+          (void)texture_cache.FindTexture(adaptive_img2, desc2);
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, resources.GetCommandScheduler().Current(),
+              adaptive_img2, {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+              vk::ClearValue{vk::ClearColorValue{texel2}});
+          adaptive_queued = TextureCacheTestAccess::PendingDownload(
+              texture_cache, adaptive_img2);
+          texture_cache.ProcessDownloadImages();
+          adaptive_tex_tick = resources.GetCommandScheduler().CurrentTick();
+          resources.GetCommandScheduler().Flush();
+        });
+        resources.GetCommandScheduler().WaitPriorityOperations(adaptive_tex_tick);
+        Common::DebugCounters::SetEnabled(true);
+        const auto tex_faults_before =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+        std::array<uint32_t, 4> adaptive_second{};
+        std::memcpy(adaptive_second.data(),
+                    reinterpret_cast<const void *>(adaptive_tex_addr),
+                    sizeof(adaptive_second));
+        const auto adaptive_tex_faults =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults) -
+            tex_faults_before;
+        Common::DebugCounters::SetEnabled(false);
+        Require("GpuCommandLane", "adaptive async small texture readback",
+                adaptive_queued && adaptive_second == written2 &&
+                    adaptive_tex_faults == 0 &&
+                    !TextureCacheTestAccess::WriteBacksPending(texture_cache),
+                "enrolled small texture rewrite did not land asynchronously "
+                "via ProcessDownloadImages");
+      }
+
       gpu.SendCommandSync([&] {
         TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
       });

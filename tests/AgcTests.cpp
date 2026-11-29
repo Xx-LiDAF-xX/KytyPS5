@@ -235,10 +235,15 @@ TEST(Agc, UnregisterWorkloadStreamAndNewExports) {
 	         "opR1JeJZCBU", "QhPDD513V0w", "aP1Ki9G3++4", "UQGTw4xRlcM", "ca4KPvp0qLQ",
 	         "j4emHHndCPY", "mljzuGDZRQ4", "pYoKs3lPy88", "mStuvI0zOtc", "r98I08t+LOg",
 	         "2ccJz9LQI+w", "rUuVjyR+Rd4", "+u6dKSLWM2o", "G0jrLdvEqDw", "Xq5WmbwPTnQ",
-	         "LepGrgk77sM", "M9yBzRKkjPc", "n5ElQVYsU1A",
+	         "LepGrgk77sM", "M9yBzRKkjPc", "n5ElQVYsU1A", "7Wa3aeJgeVU", "xb8VgcXQhvI",
 	     }) {
 		EXPECT_NE(symbols.FindByNid(nid, Loader::SymbolType::Func), nullptr) << nid;
 	}
+	const auto* branch_patch_modern = symbols.FindByNid("7Wa3aeJgeVU", Loader::SymbolType::Func);
+	const auto* branch_patch_sdk100 = symbols.FindByNid("xb8VgcXQhvI", Loader::SymbolType::Func);
+	ASSERT_NE(branch_patch_modern, nullptr);
+	ASSERT_NE(branch_patch_sdk100, nullptr);
+	EXPECT_EQ(branch_patch_sdk100->vaddr, branch_patch_modern->vaddr);
 }
 
 TEST(AgcDeathTest, DrawIndirectMultiNeedsABuffer) {

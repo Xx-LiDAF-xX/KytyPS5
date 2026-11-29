@@ -763,6 +763,18 @@ static const int64_t* KYTY_SYSV_ABI JsonValueGetInteger(const JsonValue* self) {
 	return &zero;
 }
 
+static const uint64_t* KYTY_SYSV_ABI JsonValueGetUInteger(const JsonValue* self) {
+	PRINT_NAME();
+
+	static const uint64_t zero = 0;
+	if (self != nullptr &&
+	    (self->type == JsonValueTypeUInteger ||
+	     (self->type == JsonValueTypeInteger && self->integer >= 0))) {
+		return &self->uinteger;
+	}
+	return &zero;
+}
+
 static const double* KYTY_SYSV_ABI JsonValueGetReal(const JsonValue* self) {
 	PRINT_NAME();
 
@@ -1129,6 +1141,7 @@ LIB_DEFINE(InitNet_1_Json2) {
 	LIB_FUNC("IlsmvBtMkak", LibJson2::JsonValueGetObject);
 	LIB_FUNC("SHtAad20YYM", LibJson2::JsonValueGetType);
 	LIB_FUNC("DIxvoy7Ngvk", LibJson2::JsonValueGetInteger);
+	LIB_FUNC("sn4HNCtNRzY", LibJson2::JsonValueGetUInteger);
 	LIB_FUNC("qSmqLXXCPas", LibJson2::JsonStringCtor);
 	LIB_FUNC("ONT8As5R1ug", LibJson2::JsonValueGetArray);
 	LIB_FUNC("3qrge7L-AU4", LibJson2::JsonValueGetReal);

@@ -1,8 +1,13 @@
 #include "common/abi.h"
 #include "libs/dialog.h"
+#include "libs/errno.h"
 #include "libs/imeDialog.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 namespace Libs {
 
@@ -154,19 +159,259 @@ namespace LibPlayerInvitationDialog {
 
 LIB_NAME("PlayerInvitationDialog", "PlayerInvitationDialog");
 
-constexpr int PLAYER_INVITATION_DIALOG_STATUS_NONE = 0;
+constexpr int COMMON_DIALOG_STATUS_NONE        = 0;
+constexpr int COMMON_DIALOG_STATUS_INITIALIZED = 1;
+constexpr int COMMON_DIALOG_STATUS_FINISHED    = 3;
+constexpr int COMMON_DIALOG_RESULT_USER_CANCELED = 1;
+
+constexpr int COMMON_DIALOG_ERROR_NOT_INITIALIZED     = static_cast<int>(0x80B80003u);
+constexpr int COMMON_DIALOG_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x80B80004u);
+constexpr int COMMON_DIALOG_ERROR_NOT_FINISHED        = static_cast<int>(0x80B80005u);
+constexpr int COMMON_DIALOG_ERROR_ARG_NULL            = static_cast<int>(0x80B8000Du);
+
+struct PlayerInvitationDialogResult {
+	uint32_t version;
+	int32_t  result;
+	uint8_t  reserved[32];
+};
+
+static_assert(sizeof(PlayerInvitationDialogResult) == 40 &&
+              offsetof(PlayerInvitationDialogResult, result) == 4);
+
+static int g_player_invitation_status = COMMON_DIALOG_STATUS_NONE;
+
+static int KYTY_SYSV_ABI PlayerInvitationDialogInitialize(const void* /*param*/) {
+	PRINT_NAME();
+	if (g_player_invitation_status != COMMON_DIALOG_STATUS_NONE) {
+		return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+	}
+	g_player_invitation_status = COMMON_DIALOG_STATUS_INITIALIZED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayerInvitationDialogTerminate() {
+	PRINT_NAME();
+	if (g_player_invitation_status == COMMON_DIALOG_STATUS_NONE) {
+		return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	g_player_invitation_status = COMMON_DIALOG_STATUS_NONE;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayerInvitationDialogOpen(const void* param) {
+	PRINT_NAME();
+	if (g_player_invitation_status == COMMON_DIALOG_STATUS_NONE) {
+		return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (param == nullptr) {
+		return COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	g_player_invitation_status = COMMON_DIALOG_STATUS_FINISHED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayerInvitationDialogGetStatus() {
+	PRINT_NAME();
+	return g_player_invitation_status;
+}
 
 static int KYTY_SYSV_ABI PlayerInvitationDialogUpdateStatus() {
 	PRINT_NAME();
+	return g_player_invitation_status;
+}
 
-	return PLAYER_INVITATION_DIALOG_STATUS_NONE;
+static int KYTY_SYSV_ABI PlayerInvitationDialogGetResult(PlayerInvitationDialogResult* result) {
+	PRINT_NAME();
+	if (g_player_invitation_status == COMMON_DIALOG_STATUS_NONE) {
+		return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (result == nullptr) {
+		return COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	if (g_player_invitation_status != COMMON_DIALOG_STATUS_FINISHED) {
+		return COMMON_DIALOG_ERROR_NOT_FINISHED;
+	}
+	std::memset(result, 0, sizeof(*result));
+	result->version = 1;
+	result->result  = COMMON_DIALOG_RESULT_USER_CANCELED;
+	return OK;
 }
 
 LIB_DEFINE(InitDialog_1_PlayerInvitationDialog) {
+	LIB_FUNC("JDwx3Bl4bB4", PlayerInvitationDialogInitialize);
+	LIB_FUNC("gDm5a6GSE94", PlayerInvitationDialogTerminate);
+	LIB_FUNC("rKPTlHwGa4k", PlayerInvitationDialogOpen);
+	LIB_FUNC("t260bA5N4uA", PlayerInvitationDialogGetStatus);
 	LIB_FUNC("kFhuwHrIUqs", PlayerInvitationDialogUpdateStatus);
+	LIB_FUNC("AhqlQ8cngrk", PlayerInvitationDialogGetResult);
 }
 
 } // namespace LibPlayerInvitationDialog
+
+namespace LibCdlgG2P {
+
+LIB_NAME("CdlgG2P", "CdlgG2P");
+
+struct G2PDialogResult {
+	uint64_t size;
+	int32_t  result;
+	uint8_t  reserved[60];
+};
+
+static_assert(sizeof(G2PDialogResult) == 72 && offsetof(G2PDialogResult, result) == 8);
+
+static int g_g2p_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE;
+
+static int KYTY_SYSV_ABI G2PDialogInitialize() {
+	PRINT_NAME();
+	if (g_g2p_status != LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+	}
+	g_g2p_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_INITIALIZED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI G2PDialogTerminate() {
+	PRINT_NAME();
+	if (g_g2p_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	g_g2p_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI G2PDialogOpen(const void* param) {
+	PRINT_NAME();
+	if (g_g2p_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (param == nullptr) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	g_g2p_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI G2PDialogGetStatus() {
+	PRINT_NAME();
+	return g_g2p_status;
+}
+
+static int KYTY_SYSV_ABI G2PDialogUpdateStatus() {
+	PRINT_NAME();
+	return g_g2p_status;
+}
+
+static int KYTY_SYSV_ABI G2PDialogGetResult(G2PDialogResult* result) {
+	PRINT_NAME();
+	if (g_g2p_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (result == nullptr) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	if (g_g2p_status != LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_FINISHED;
+	}
+	std::memset(result, 0, sizeof(*result));
+	result->size   = sizeof(*result);
+	result->result = LibPlayerInvitationDialog::COMMON_DIALOG_RESULT_USER_CANCELED;
+	return OK;
+}
+
+LIB_DEFINE(InitDialog_1_CdlgG2P) {
+	LIB_FUNC("SWRH9B4oil8", G2PDialogInitialize);
+	LIB_FUNC("jdhjw0pRmyQ", G2PDialogTerminate);
+	LIB_FUNC("biwS5HG-DBY", G2PDialogOpen);
+	LIB_FUNC("Wi6pRLPS8cc", G2PDialogGetStatus);
+	LIB_FUNC("tkRwnzG4Tus", G2PDialogUpdateStatus);
+	LIB_FUNC("vpA-xXvhfeY", G2PDialogGetResult);
+}
+
+} // namespace LibCdlgG2P
+
+namespace LibCdlgPlayerReview {
+
+LIB_NAME("CdlgPlayerReview", "CdlgPlayerReview");
+
+struct PlayerReviewDialogResult {
+	uint64_t size;
+	int32_t  result;
+	uint8_t  reserved[60];
+};
+
+static_assert(sizeof(PlayerReviewDialogResult) == 72 &&
+              offsetof(PlayerReviewDialogResult, result) == 8);
+
+static int g_player_review_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE;
+
+static int KYTY_SYSV_ABI PlayerReviewDialogInitialize() {
+	PRINT_NAME();
+	if (g_player_review_status != LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+	}
+	g_player_review_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_INITIALIZED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayerReviewDialogTerminate() {
+	PRINT_NAME();
+	if (g_player_review_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	g_player_review_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayerReviewDialogOpen(const void* param) {
+	PRINT_NAME();
+	if (g_player_review_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (param == nullptr) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	g_player_review_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayerReviewDialogGetStatus() {
+	PRINT_NAME();
+	return g_player_review_status;
+}
+
+static int KYTY_SYSV_ABI PlayerReviewDialogUpdateStatus() {
+	PRINT_NAME();
+	return g_player_review_status;
+}
+
+static int KYTY_SYSV_ABI PlayerReviewDialogGetResult(PlayerReviewDialogResult* result) {
+	PRINT_NAME();
+	if (g_player_review_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (result == nullptr) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	if (g_player_review_status != LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_FINISHED;
+	}
+	std::memset(result, 0, sizeof(*result));
+	result->size   = sizeof(*result);
+	result->result = LibPlayerInvitationDialog::COMMON_DIALOG_RESULT_USER_CANCELED;
+	return OK;
+}
+
+LIB_DEFINE(InitDialog_1_CdlgPlayerReview) {
+	LIB_FUNC("UtXl-tmi7iw", PlayerReviewDialogInitialize);
+	LIB_FUNC("RmJKkzZFNFA", PlayerReviewDialogTerminate);
+	LIB_FUNC("CtygVRCL+bA", PlayerReviewDialogOpen);
+	LIB_FUNC("UYw6RlK7bcQ", PlayerReviewDialogGetStatus);
+	LIB_FUNC("4J5F23VgTjY", PlayerReviewDialogUpdateStatus);
+	LIB_FUNC("VuKbx6zlEG4", PlayerReviewDialogGetResult);
+}
+
+} // namespace LibCdlgPlayerReview
 
 LIB_DEFINE(InitDialog_1) {
 	LibCommonDialog::InitDialog_1_CommonDialog(s);
@@ -178,6 +423,8 @@ LIB_DEFINE(InitDialog_1) {
 	LibMsgDialog::InitDialog_1_MsgDialog(s);
 	LibErrorDialog::InitDialog_1_ErrorDialog(s);
 	LibPlayerInvitationDialog::InitDialog_1_PlayerInvitationDialog(s);
+	LibCdlgG2P::InitDialog_1_CdlgG2P(s);
+	LibCdlgPlayerReview::InitDialog_1_CdlgPlayerReview(s);
 }
 
 } // namespace Libs

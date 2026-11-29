@@ -290,7 +290,7 @@ void CommandScheduler::DrainPriorityOperations() {
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
-	EXIT_IF(tick > m_submitted_tick.load(std::memory_order_acquire) &&
+	EXIT_IF(tick >= CurrentTick() &&
 	        !m_priority_operations.empty() && m_priority_operations.front().tick <= tick);
 	m_operation_available.wait(lock, [this, tick] {
 		const bool active_before_or_at =

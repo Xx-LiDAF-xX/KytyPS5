@@ -964,6 +964,9 @@ struct EpollRegistration {
 
 struct EpollSlot {
 	std::vector<EpollRegistration> registrations;
+	uint32_t                       waiters       = 0;
+	uint64_t                       abort_epoch   = 0;
+	bool                           pending_abort = false;
 };
 
 static std::mutex                         g_epoll_mutex;
@@ -1776,135 +1779,214 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 		return SetGuestSocketError(Posix::POSIX_EINVAL);
 	}
 
-	std::vector<EpollRegistration> registrations;
+	uint64_t start_abort_epoch = 0;
 	{
-		std::unique_lock lock(g_epoll_mutex);
-		auto*            slot = GetEpollSlot(eid);
+		std::lock_guard lock(g_epoll_mutex);
+		auto*           slot = GetEpollSlot(eid);
 		if (slot == nullptr) {
 			return SetGuestSocketError(Posix::POSIX_EBADF);
 		}
+		if (slot->pending_abort) {
+			slot->pending_abort = false;
+			return SetGuestSocketError(Posix::POSIX_EINTR);
+		}
+		start_abort_epoch = slot->abort_epoch;
+		++slot->waiters;
+	}
 
-		if (slot->registrations.empty() && timeout != 0) {
-			auto ready = [eid] {
-				auto* current = GetEpollSlot(eid);
-				return current == nullptr || !current->registrations.empty();
-			};
-			if (timeout < 0) {
-				g_epoll_changed.wait(lock, ready);
-			} else {
-				g_epoll_changed.wait_for(lock, std::chrono::microseconds(timeout), ready);
+	struct WaiterGuard {
+		int eid;
+		~WaiterGuard() {
+			std::lock_guard lock(g_epoll_mutex);
+			if (auto* slot = GetEpollSlot(eid); slot != nullptr && slot->waiters > 0) {
+				--slot->waiters;
 			}
-			slot = GetEpollSlot(eid);
+		}
+	} waiter_guard {eid};
+
+	const auto deadline =
+	    timeout >= 0 ? std::optional(std::chrono::steady_clock::now() +
+	                                 std::chrono::microseconds(timeout))
+	                 : std::nullopt;
+
+	for (;;) {
+		std::vector<EpollRegistration> registrations;
+		{
+			std::unique_lock lock(g_epoll_mutex);
+			auto*            slot = GetEpollSlot(eid);
 			if (slot == nullptr) {
 				return SetGuestSocketError(Posix::POSIX_EBADF);
 			}
+			if (slot->abort_epoch != start_abort_epoch) {
+				return SetGuestSocketError(Posix::POSIX_EINTR);
+			}
+
+			if (slot->registrations.empty()) {
+				if (timeout == 0) {
+					return 0;
+				}
+				auto ready = [eid, start_abort_epoch] {
+					auto* current = GetEpollSlot(eid);
+					return current == nullptr || current->abort_epoch != start_abort_epoch ||
+					       !current->registrations.empty();
+				};
+				if (!deadline) {
+					g_epoll_changed.wait(lock, ready);
+				} else if (!g_epoll_changed.wait_until(lock, *deadline, ready)) {
+					return 0;
+				}
+				slot = GetEpollSlot(eid);
+				if (slot == nullptr) {
+					return SetGuestSocketError(Posix::POSIX_EBADF);
+				}
+				if (slot->abort_epoch != start_abort_epoch) {
+					return SetGuestSocketError(Posix::POSIX_EINTR);
+				}
+				if (slot->registrations.empty()) {
+					return 0;
+				}
+			}
+			registrations = slot->registrations;
 		}
-		registrations = slot->registrations;
-	}
 
-	if (registrations.empty()) {
-		return 0;
-	}
+		struct HostRegistration {
+			EpollRegistration guest;
+			NativeSocket      socket = INVALID_NATIVE_SOCKET;
+			SocketSlot        state;
+		};
 
-	struct HostRegistration {
-		EpollRegistration guest;
-		NativeSocket      socket = INVALID_NATIVE_SOCKET;
-		SocketSlot        state;
-	};
+		fd_set host_read {};
+		fd_set host_write {};
+		fd_set host_except {};
+		FD_ZERO(&host_read);
+		FD_ZERO(&host_write);
+		FD_ZERO(&host_except);
 
-	fd_set host_read {};
-	fd_set host_write {};
-	fd_set host_except {};
-	FD_ZERO(&host_read);
-	FD_ZERO(&host_write);
-	FD_ZERO(&host_except);
-
-	std::vector<HostRegistration> host_registrations;
-	std::vector<std::shared_ptr<SocketTransport>> stream_reads;
-	host_registrations.reserve(registrations.size());
-	int host_nfds = 0;
-	for (const auto& registration: registrations) {
-		NativeSocket socket = INVALID_NATIVE_SOCKET;
-		SocketSlot   state;
-		if (!GetSocketBackend(registration.id, &socket, &state)) {
-			continue;
-		}
+		std::vector<HostRegistration>                   host_registrations;
+		std::vector<std::shared_ptr<SocketTransport>> stream_reads;
+		host_registrations.reserve(registrations.size());
+		int host_nfds = 0;
+		for (const auto& registration: registrations) {
+			NativeSocket socket = INVALID_NATIVE_SOCKET;
+			SocketSlot   state;
+			if (!GetSocketBackend(registration.id, &socket, &state)) {
+				continue;
+			}
 #if defined(_WIN32)
-		if (host_registrations.size() >= FD_SETSIZE) {
-			return SetGuestSocketError(Posix::POSIX_EINVAL);
-		}
+			if (host_registrations.size() >= FD_SETSIZE) {
+				return SetGuestSocketError(Posix::POSIX_EINVAL);
+			}
 #else
-		if (socket >= FD_SETSIZE) {
-			return SetGuestSocketError(Posix::POSIX_EINVAL);
-		}
-		host_nfds = std::max(host_nfds, socket + 1);
+			if (socket >= FD_SETSIZE) {
+				return SetGuestSocketError(Posix::POSIX_EINVAL);
+			}
+			host_nfds = std::max(host_nfds, socket + 1);
 #endif
-		if ((registration.event.events & EPOLL_IN) != 0) {
-			FD_SET(socket, &host_read);
+			if ((registration.event.events & EPOLL_IN) != 0) {
+				FD_SET(socket, &host_read);
 #if defined(_WIN32)
-			if (state.transport->type == SOCK_STREAM) {
-				stream_reads.push_back(state.transport);
-			}
+				if (state.transport->type == SOCK_STREAM) {
+					stream_reads.push_back(state.transport);
+				}
 #endif
-		}
-		if ((registration.event.events & EPOLL_OUT) != 0) {
-			FD_SET(socket, &host_write);
-		}
-		FD_SET(socket, &host_except);
-		host_registrations.push_back({registration, socket, std::move(state)});
-	}
-
-	if (host_registrations.empty()) {
-		return 0;
-	}
-
-	timeval  host_timeout {};
-	timeval* host_timeout_ptr = nullptr;
-	if (timeout >= 0) {
-		host_timeout.tv_sec  = timeout / 1000000;
-		host_timeout.tv_usec = timeout % 1000000;
-		host_timeout_ptr     = &host_timeout;
-	}
-	const int result = SelectSockets(host_nfds, &host_read, &host_write, &host_except,
-	                                 host_timeout_ptr, stream_reads);
-	if (result < 0) {
-		return SetHostSocketError();
-	}
-	if (result == 0) {
-		return 0;
-	}
-
-	int count = 0;
-	for (const auto& registration: host_registrations) {
-		uint32_t ready = 0;
-		if ((registration.guest.event.events & EPOLL_IN) != 0 &&
-		    FD_ISSET(registration.socket, &host_read)) {
-			if (registration.state.p2p) {
-				return SetGuestSocketError(Posix::POSIX_EOPNOTSUPP);
 			}
-			ready |= EPOLL_IN;
+			if ((registration.event.events & EPOLL_OUT) != 0) {
+				FD_SET(socket, &host_write);
+			}
+			FD_SET(socket, &host_except);
+			host_registrations.push_back({registration, socket, std::move(state)});
 		}
-		if ((registration.guest.event.events & EPOLL_OUT) != 0 &&
-		    FD_ISSET(registration.socket, &host_write)) {
-			ready |= EPOLL_OUT;
+
+		if (host_registrations.empty()) {
+			return 0;
 		}
-		if (FD_ISSET(registration.socket, &host_except)) {
-			ready |= EPOLL_ERR;
+
+		auto slice_us = std::chrono::microseconds(timeout == 0 ? 0 : 10'000);
+		if (deadline) {
+			const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
+			    *deadline - std::chrono::steady_clock::now());
+			slice_us = std::min(slice_us, std::max(remaining, std::chrono::microseconds::zero()));
 		}
-		if (ready == 0) {
+		timeval host_timeout {};
+		host_timeout.tv_sec  = static_cast<long>(slice_us.count() / 1'000'000);
+		host_timeout.tv_usec = static_cast<long>(slice_us.count() % 1'000'000);
+
+		const int result = SelectSockets(host_nfds, &host_read, &host_write, &host_except,
+		                                 &host_timeout, stream_reads);
+		if (result < 0) {
+			return SetHostSocketError();
+		}
+		{
+			std::lock_guard lock(g_epoll_mutex);
+			auto*           slot = GetEpollSlot(eid);
+			if (slot == nullptr) {
+				return SetGuestSocketError(Posix::POSIX_EBADF);
+			}
+			if (slot->abort_epoch != start_abort_epoch) {
+				return SetGuestSocketError(Posix::POSIX_EINTR);
+			}
+		}
+		if (result == 0) {
+			if (timeout == 0 || (deadline && std::chrono::steady_clock::now() >= *deadline)) {
+				return 0;
+			}
 			continue;
 		}
 
-		auto& output    = events[count++];
-		output          = registration.guest.event;
-		output.events   = ready;
-		output.reserved = 0;
-		output.ident    = static_cast<uint64_t>(registration.guest.id);
-		if (count == maxevents) {
-			break;
+		int count = 0;
+		for (const auto& registration: host_registrations) {
+			uint32_t ready = 0;
+			if ((registration.guest.event.events & EPOLL_IN) != 0 &&
+			    FD_ISSET(registration.socket, &host_read)) {
+				if (registration.state.p2p) {
+					return SetGuestSocketError(Posix::POSIX_EOPNOTSUPP);
+				}
+				ready |= EPOLL_IN;
+			}
+			if ((registration.guest.event.events & EPOLL_OUT) != 0 &&
+			    FD_ISSET(registration.socket, &host_write)) {
+				ready |= EPOLL_OUT;
+			}
+			if (FD_ISSET(registration.socket, &host_except)) {
+				ready |= EPOLL_ERR;
+			}
+			if (ready == 0) {
+				continue;
+			}
+
+			auto& output    = events[count++];
+			output          = registration.guest.event;
+			output.events   = ready;
+			output.reserved = 0;
+			output.ident    = static_cast<uint64_t>(registration.guest.id);
+			if (count == maxevents) {
+				break;
+			}
 		}
+		return count;
 	}
-	return count;
+}
+
+int KYTY_SYSV_ABI EpollAbort(int eid, int flags) {
+	PRINT_NAME();
+
+	constexpr int EPOLL_ABORT_FLAG_PRESERVATION = 0x00000001;
+	if ((flags & ~EPOLL_ABORT_FLAG_PRESERVATION) != 0) {
+		return SetGuestSocketError(Posix::POSIX_EINVAL);
+	}
+
+	std::lock_guard lock(g_epoll_mutex);
+	auto*           slot = GetEpollSlot(eid);
+	if (slot == nullptr) {
+		return SetGuestSocketError(Posix::POSIX_EBADF);
+	}
+	if (slot->waiters > 0) {
+		++slot->abort_epoch;
+		g_epoll_changed.notify_all();
+	} else if ((flags & EPOLL_ABORT_FLAG_PRESERVATION) != 0) {
+		slot->pending_abort = true;
+	}
+	return 0;
 }
 
 int KYTY_SYSV_ABI EpollDestroy(int eid) {
@@ -1914,6 +1996,29 @@ int KYTY_SYSV_ABI EpollDestroy(int eid) {
 	}
 
 	LibKernel::Descriptors::Release(eid);
+	g_epoll_changed.notify_all();
+	return 0;
+}
+
+int KYTY_SYSV_ABI SocketAbort(int s, int flags) {
+	PRINT_NAME();
+
+	constexpr int SOCKET_ABORT_VALID_FLAGS = 0x00000007;
+	if ((flags & ~SOCKET_ABORT_VALID_FLAGS) != 0) {
+		return SetGuestSocketError(Posix::POSIX_EINVAL);
+	}
+
+	NativeSocket                    socket = INVALID_NATIVE_SOCKET;
+	SocketSlot                      state;
+	std::shared_ptr<SocketTransport> transport;
+	if (!GetSocketBackend(s, &socket, &state, &transport)) {
+		return -1;
+	}
+#if defined(_WIN32)
+	if (!state.p2p && transport->type == SOCK_STREAM) {
+		transport->receive_shutdown.store(true, std::memory_order_relaxed);
+	}
+#endif
 	g_epoll_changed.notify_all();
 	return 0;
 }
@@ -2850,6 +2955,18 @@ int KYTY_SYSV_ABI SslTerm(int ssl_ctx_id) {
 	EXIT_IF(g_net == nullptr);
 
 	if (!g_net->SslTerm(Network::Id(ssl_ctx_id))) {
+		return SSL_ERROR_INVALID_ID;
+	}
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI SslClose(int ssl_id) {
+	PRINT_NAME();
+
+	LOGF("\t ssl_id = %d\n", ssl_id);
+
+	if (ssl_id <= 0) {
 		return SSL_ERROR_INVALID_ID;
 	}
 
@@ -4720,6 +4837,23 @@ int KYTY_SYSV_ABI NpCheckPremium(int req_id, const NpCheckPremiumParameter* para
 
 	// The simulated account has no premium eligibility.
 	return np_complete_locked(request, np_reachability_result(param->user_id));
+}
+
+int KYTY_SYSV_ABI NpNotifyPremiumFeature(const NpCheckPremiumParameter* param) {
+	PRINT_NAME();
+
+	if (param == nullptr) {
+		return np_error_invalid_argument;
+	}
+	if (param->size != sizeof(NpCheckPremiumParameter)) {
+		return np_error_invalid_size;
+	}
+
+	LOGF("\t user_id  = %d\n"
+	     "\t features = 0x%016" PRIx64 "\n",
+	     param->user_id, param->features);
+
+	return IsSignedIn(param->user_id) ? OK : np_error_signed_out;
 }
 
 int KYTY_SYSV_ABI NpGetState(int user_id, uint32_t* state) {

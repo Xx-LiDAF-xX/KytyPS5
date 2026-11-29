@@ -1613,6 +1613,49 @@ int KYTY_SYSV_ABI KernelChmod(const char* path, uint16_t mode) {
 	return OK;
 }
 
+int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
+	PRINT_NAME();
+
+	if (path == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+	if (std::strlen(path) > 255) {
+		return KERNEL_ERROR_ENAMETOOLONG;
+	}
+	if (times != nullptr &&
+	    (times[0].tv_usec < 0 || times[0].tv_usec >= 1'000'000 ||
+	     times[1].tv_usec < 0 || times[1].tv_usec >= 1'000'000)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	bool       read_only = false;
+	const auto real_name = g_mount_points->ResolvePath(path, &read_only);
+	if (real_name.empty() || !Common::File::GetInfo(real_name)) {
+		return KERNEL_ERROR_ENOENT;
+	}
+	if (read_only) {
+		return KERNEL_ERROR_EROFS;
+	}
+
+	std::error_code error;
+	if (times == nullptr) {
+		std::filesystem::last_write_time(real_name, std::filesystem::file_time_type::clock::now(),
+		                                 error);
+	} else {
+		const auto target_sys = std::chrono::system_clock::time_point(
+		    std::chrono::duration_cast<std::chrono::system_clock::duration>(
+		        std::chrono::seconds(times[1].tv_sec) +
+		        std::chrono::microseconds(times[1].tv_usec)));
+		const auto target_ftime =
+		    std::filesystem::file_time_type::clock::now() +
+		    std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
+		        target_sys - std::chrono::system_clock::now());
+		std::filesystem::last_write_time(real_name, target_ftime, error);
+	}
+
+	return error ? KERNEL_ERROR_EIO : OK;
+}
+
 int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 	PRINT_NAME();
 

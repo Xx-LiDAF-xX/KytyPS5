@@ -1,12 +1,20 @@
 #include "common/abi.h"
+#include "common/emulatorConfig.h"
+#include "common/threads.h"
+#include "kernel/fileSystem.h"
 #include "libs/errno.h"
+#include "libs/libs.h"
 #include "libs/network.h"
 #include "loader/symbolDatabase.h"
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 
 namespace Libs::LibNet {
 void InitNet_1_Net(Loader::SymbolDatabase *symbols);
@@ -18,6 +26,32 @@ void InitNet_1_Ssl(Loader::SymbolDatabase *symbols);
 
 namespace Libs::LibNpTrophy2 {
 void InitNet_1_NpTrophy2(Loader::SymbolDatabase *symbols);
+}
+
+namespace Libs::LibNpUtility {
+void InitNet_1_NpUtility(Loader::SymbolDatabase *symbols);
+}
+
+namespace Libs::LibNpWebApi2 {
+void InitNet_1_NpWebApi2(Loader::SymbolDatabase *symbols);
+}
+
+namespace Libs::LibNpManager {
+void InitNet_1_NpManager(Loader::SymbolDatabase *symbols);
+}
+
+namespace Libs::LibNpCommerce {
+void InitNet_1_NpCommerce(Loader::SymbolDatabase *symbols);
+}
+
+namespace Libs::LibJson2 {
+void InitNet_1_Json2(Loader::SymbolDatabase *symbols);
+}
+
+namespace Libs {
+void InitDialog_1(Loader::SymbolDatabase *symbols);
+void InitAgcDriver_1(Loader::SymbolDatabase *symbols);
+void InitLibKernel_1(Loader::SymbolDatabase *symbols);
 }
 
 namespace {
@@ -201,6 +235,293 @@ TEST_F(NetResolverTest, GetpeernameReportsConnectedPeer) {
   const auto unregister_cb = Function<UnregisterCallbackFn>("wVqxM58sIKs");
   ASSERT_NE(unregister_cb, nullptr);
   EXPECT_EQ(unregister_cb(), 0);
+}
+
+TEST_F(NetResolverTest, EpollAbortAndSocketAbortInterruptAndValidate) {
+  using EpollAbortFn = int(KYTY_SYSV_ABI *)(int, int);
+  using EpollWaitFn =
+      int(KYTY_SYSV_ABI *)(int, Network::Net::NetEpollEvent *, int, int);
+  using SocketAbortFn = int(KYTY_SYSV_ABI *)(int, int);
+  const auto epoll_abort = Function<EpollAbortFn>("w21YgGGNtBk");
+  const auto epoll_wait = Function<EpollWaitFn>("drjIbDbA7UQ");
+  const auto socket_abort = Function<SocketAbortFn>("zJGf8xjFnQE");
+  ASSERT_NE(epoll_abort, nullptr);
+  ASSERT_NE(epoll_wait, nullptr);
+  ASSERT_NE(socket_abort, nullptr);
+
+  EXPECT_EQ(epoll_abort(-1, 0), Network::NET_ERROR_EBADF);
+  const int eid = Network::Net::EpollCreate("poll", 0);
+  ASSERT_GE(eid, 0);
+  EXPECT_EQ(epoll_abort(eid, 0x2), Network::NET_ERROR_EINVAL);
+
+  // Preserved abort wakes the next EpollWait with EINTR once.
+  ASSERT_EQ(epoll_abort(eid, 0x1), 0);
+  Network::Net::NetEpollEvent ev{};
+  EXPECT_EQ(epoll_wait(eid, &ev, 1, 0), Network::NET_ERROR_EINTR);
+  EXPECT_EQ(epoll_wait(eid, &ev, 1, 0), 0);
+
+  // Concurrent abort wakes a blocked EpollWait on a registered UDP socket.
+  const int udp = Network::Net::Socket(2, 2, 17);
+  ASSERT_GE(udp, 0);
+  Network::Net::NetEpollEvent reg{};
+  reg.events = 0x1;
+  ASSERT_EQ(Network::Net::EpollControl(eid, 1, udp, &reg), 0);
+
+  int wait_result = 0;
+  std::thread waiter([&] { wait_result = epoll_wait(eid, &ev, 1, 5'000'000); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(epoll_abort(eid, 0), 0);
+  waiter.join();
+  EXPECT_EQ(wait_result, Network::NET_ERROR_EINTR);
+
+  EXPECT_EQ(socket_abort(-1, 0), Network::NET_ERROR_EBADF);
+  EXPECT_EQ(socket_abort(udp, 0x8), Network::NET_ERROR_EINVAL);
+  EXPECT_EQ(socket_abort(udp, 0), 0);
+
+  EXPECT_EQ(Network::Net::SocketClose(udp), 0);
+  EXPECT_EQ(Network::Net::EpollDestroy(eid), 0);
+}
+
+TEST_F(NetResolverTest, NpUtilityBandwidthTestLifecycle) {
+  Config::Initialize();
+  Libs::LibNpUtility::InitNet_1_NpUtility(&symbols);
+
+  struct InitParam {
+    size_t size;
+    int32_t thread_priority;
+    int32_t padding;
+    uint64_t cpu_affinity_mask;
+    uint8_t reserved[32];
+  };
+  struct BandwidthResult {
+    double upload_bps;
+    double download_bps;
+    int32_t result;
+    char padding[36];
+  };
+
+  using StartDirFn = int(KYTY_SYSV_ABI *)(const InitParam *, uint32_t);
+  using StartBothFn = int(KYTY_SYSV_ABI *)(const InitParam *);
+  using GetStatusFn = int(KYTY_SYSV_ABI *)(int, int32_t *);
+  using AbortFn = int(KYTY_SYSV_ABI *)(int);
+  using ShutdownFn = int(KYTY_SYSV_ABI *)(int, BandwidthResult *);
+
+  const auto start_dl = Function<StartDirFn>("hqzi1IHdQQQ");
+  const auto start_ul = Function<StartDirFn>("mA0zsbqm+kA");
+  const auto start_both = Function<StartBothFn>("jktww3yJXnc");
+  const auto get_status = Function<GetStatusFn>("BYIZGKm6bO4");
+  const auto abort_fn = Function<AbortFn>("kvdMF48mB3Y");
+  const auto shutdown_fn = Function<ShutdownFn>("pLr1fEQS1z8");
+  ASSERT_NE(start_dl, nullptr);
+  ASSERT_NE(start_ul, nullptr);
+  ASSERT_NE(start_both, nullptr);
+  ASSERT_NE(get_status, nullptr);
+  ASSERT_NE(abort_fn, nullptr);
+  ASSERT_NE(shutdown_fn, nullptr);
+
+  InitParam param{};
+  param.size = sizeof(param);
+  param.thread_priority = 700;
+  param.cpu_affinity_mask = 0x1fff;
+
+  // Offline mode returns network-not-available immediately.
+  Config::ConfigOptions opts{};
+  opts.network_connected = false;
+  Config::Load(opts);
+  EXPECT_LT(start_dl(&param, 10'000'000), 0);
+
+  // Online mode completes download and upload bandwidth measurements cleanly.
+  opts.network_connected = true;
+  opts.psn_emulation_enabled = true;
+  Config::Load(opts);
+
+  EXPECT_LT(start_dl(nullptr, 10'000'000), 0);
+  const int dl_ctx = start_dl(&param, 10'000'000);
+  ASSERT_GT(dl_ctx, 0);
+  int32_t status = -1;
+  ASSERT_EQ(get_status(dl_ctx, &status), 0);
+  EXPECT_EQ(status, 2);
+  BandwidthResult res{};
+  ASSERT_EQ(shutdown_fn(dl_ctx, &res), 0);
+  EXPECT_GT(res.download_bps, 0.0);
+  EXPECT_EQ(res.upload_bps, 0.0);
+  EXPECT_EQ(res.result, 0);
+  EXPECT_LT(get_status(dl_ctx, &status), 0);
+
+  const int ul_ctx = start_ul(&param, 10'000'000);
+  ASSERT_GT(ul_ctx, 0);
+  ASSERT_EQ(shutdown_fn(ul_ctx, &res), 0);
+  EXPECT_GT(res.upload_bps, 0.0);
+  EXPECT_EQ(res.download_bps, 0.0);
+
+  const int both_ctx = start_both(&param);
+  ASSERT_GT(both_ctx, 0);
+  ASSERT_EQ(abort_fn(both_ctx), 0);
+  ASSERT_EQ(shutdown_fn(both_ctx, &res), 0);
+  EXPECT_LT(res.result, 0);
+
+  Config::Shutdown();
+}
+
+TEST_F(NetResolverTest, NpWebApi2PushContextJson2UIntegerAndSslClose) {
+  Libs::LibNpWebApi2::InitNet_1_NpWebApi2(&symbols);
+  Libs::LibJson2::InitNet_1_Json2(&symbols);
+  Libs::LibSsl::InitNet_1_Ssl(&symbols);
+  Libs::LibNpCommerce::InitNet_1_NpCommerce(&symbols);
+  Libs::LibNpManager::InitNet_1_NpManager(&symbols);
+  Libs::InitAgcDriver_1(&symbols);
+
+  struct PushContextId {
+    char uuid[37];
+  };
+  using CreatePushCtxFn = int(KYTY_SYSV_ABI *)(int, PushContextId *);
+  using StartPushCtxFn = int(KYTY_SYSV_ABI *)(int, const PushContextId *);
+  using RegPushCtxCbFn = int(KYTY_SYSV_ABI *)(int, int, void *, void *);
+  using UnregPushCtxCbFn = int(KYTY_SYSV_ABI *)(int, int);
+  using DelPushCtxFn = int(KYTY_SYSV_ABI *)(int, const void *);
+
+  const auto create_ctx = Function<CreatePushCtxFn>("NNVf18SlbT8");
+  const auto start_ctx = Function<StartPushCtxFn>("AAj9X+4aGYA");
+  const auto reg_cb = Function<RegPushCtxCbFn>("lxtHJMwBsaU");
+  const auto unreg_cb = Function<UnregPushCtxCbFn>("PmyrbbJSFz0");
+  const auto del_ctx = Function<DelPushCtxFn>("QafxeZM3WK4");
+  ASSERT_NE(create_ctx, nullptr);
+  ASSERT_NE(start_ctx, nullptr);
+  ASSERT_NE(reg_cb, nullptr);
+  ASSERT_NE(unreg_cb, nullptr);
+  ASSERT_NE(del_ctx, nullptr);
+
+  int dummy_cb = 0;
+  const int cb_id = reg_cb(1001, 1, &dummy_cb, nullptr);
+  EXPECT_GE(cb_id, 1);
+  PushContextId ctx_id{};
+  ASSERT_EQ(create_ctx(1001, &ctx_id), 0);
+  EXPECT_EQ(std::strlen(ctx_id.uuid), 36u);
+  EXPECT_EQ(start_ctx(1001, &ctx_id), 0);
+  EXPECT_EQ(unreg_cb(1001, cb_id), 0);
+  EXPECT_EQ(del_ctx(1001, &ctx_id), 0);
+
+  // Json2::Value::getUInteger
+  alignas(8) uint8_t json_val[32]{};
+  using CtorFn = void *(KYTY_SYSV_ABI *)(void *);
+  using SetUIntFn = int(KYTY_SYSV_ABI *)(void *, uint64_t);
+  using GetUIntFn = const uint64_t *(KYTY_SYSV_ABI *)(const void *);
+  const auto val_ctor = Function<CtorFn>("qBMjqyBn3OM");
+  const auto set_uint = Function<SetUIntFn>("SIe1ZmW7e7s");
+  const auto get_uint = Function<GetUIntFn>("sn4HNCtNRzY");
+  ASSERT_NE(val_ctor, nullptr);
+  ASSERT_NE(set_uint, nullptr);
+  ASSERT_NE(get_uint, nullptr);
+
+  val_ctor(json_val);
+  EXPECT_EQ(*get_uint(nullptr), 0u);
+  EXPECT_EQ(*get_uint(json_val), 0u);
+  ASSERT_EQ(set_uint(json_val, 0x123456789abcdef0ull), 0);
+  EXPECT_EQ(*get_uint(json_val), 0x123456789abcdef0ull);
+
+  // SslClose, NpCommerce PS Store icon, NpNotifyPremiumFeature, and SDK 1.00 Agc alias
+  using SslCloseFn = int(KYTY_SYSV_ABI *)(int);
+  using ShowIconFn = int(KYTY_SYSV_ABI *)(int);
+  using HideIconFn = int(KYTY_SYSV_ABI *)();
+  const auto ssl_close = Function<SslCloseFn>("viRXSHZYd0c");
+  const auto show_icon = Function<ShowIconFn>("DHmwsa6S8Tc");
+  const auto hide_icon = Function<HideIconFn>("dsqCVsNM0Zg");
+  ASSERT_NE(ssl_close, nullptr);
+  ASSERT_NE(show_icon, nullptr);
+  ASSERT_NE(hide_icon, nullptr);
+  EXPECT_LT(ssl_close(0), 0);
+  EXPECT_EQ(ssl_close(1), 0);
+  EXPECT_LT(show_icon(3), 0);
+  EXPECT_EQ(show_icon(0), 0);
+  EXPECT_EQ(hide_icon(), 0);
+  EXPECT_NE(symbols.FindByNid("xb8VgcXQhvI", Loader::SymbolType::Func), nullptr);
+}
+
+TEST_F(NetResolverTest, DialogStateMachinesAndKernelUtimes) {
+  Libs::InitDialog_1(&symbols);
+  Libs::InitLibKernel_1(&symbols);
+
+  using InitPtrFn = int(KYTY_SYSV_ABI *)(const void *);
+  using InitVoidFn = int(KYTY_SYSV_ABI *)();
+  using OpenFn = int(KYTY_SYSV_ABI *)(const void *);
+  using StatusFn = int(KYTY_SYSV_ABI *)();
+  using TermFn = int(KYTY_SYSV_ABI *)();
+
+  struct InvResult {
+    uint32_t version;
+    int32_t result;
+    uint8_t reserved[32];
+  };
+  struct SizedResult {
+    uint64_t size;
+    int32_t result;
+    uint8_t reserved[60];
+  };
+  using InvResultFn = int(KYTY_SYSV_ABI *)(InvResult *);
+  using SizedResultFn = int(KYTY_SYSV_ABI *)(SizedResult *);
+
+  uint64_t dummy_param = 1;
+  InvResult inv_res{};
+  ASSERT_EQ(Function<InitPtrFn>("JDwx3Bl4bB4")(&dummy_param), 0);
+  ASSERT_EQ(Function<OpenFn>("rKPTlHwGa4k")(&dummy_param), 0);
+  EXPECT_EQ(Function<StatusFn>("kFhuwHrIUqs")(), 3);
+  ASSERT_EQ(Function<InvResultFn>("AhqlQ8cngrk")(&inv_res), 0);
+  EXPECT_EQ(inv_res.result, 1);
+  EXPECT_EQ(Function<TermFn>("gDm5a6GSE94")(), 0);
+
+  SizedResult g2p_res{};
+  ASSERT_EQ(Function<InitVoidFn>("SWRH9B4oil8")(), 0);
+  ASSERT_EQ(Function<OpenFn>("biwS5HG-DBY")(&dummy_param), 0);
+  EXPECT_EQ(Function<StatusFn>("tkRwnzG4Tus")(), 3);
+  ASSERT_EQ(Function<SizedResultFn>("vpA-xXvhfeY")(&g2p_res), 0);
+  EXPECT_EQ(g2p_res.result, 1);
+  EXPECT_EQ(Function<TermFn>("jdhjw0pRmyQ")(), 0);
+
+  SizedResult rev_res{};
+  ASSERT_EQ(Function<InitVoidFn>("UtXl-tmi7iw")(), 0);
+  ASSERT_EQ(Function<OpenFn>("CtygVRCL+bA")(&dummy_param), 0);
+  EXPECT_EQ(Function<StatusFn>("4J5F23VgTjY")(), 3);
+  ASSERT_EQ(Function<SizedResultFn>("VuKbx6zlEG4")(&rev_res), 0);
+  EXPECT_EQ(rev_res.result, 1);
+  EXPECT_EQ(Function<TermFn>("RmJKkzZFNFA")(), 0);
+
+  // KernelUtimes
+  Common::InitializeThreads();
+  namespace FS = Libs::LibKernel::FileSystem;
+  FS::Initialize();
+  const auto temp_dir =
+      std::filesystem::temp_directory_path() / "kyty_utimes_test";
+  std::filesystem::create_directories(temp_dir);
+  const auto host_file = temp_dir / "sample.bin";
+  {
+    std::ofstream out(host_file, std::ios::binary);
+    out << "test";
+  }
+  FS::Mount(temp_dir, "/utimes_rw", false);
+  FS::Mount(temp_dir, "/utimes_ro", true);
+
+  using UtimesFn =
+      int(KYTY_SYSV_ABI *)(const char *, const Libs::LibKernel::KernelTimeval *);
+  const auto utimes_fn = Function<UtimesFn>("0Cq8ipKr9n0");
+  ASSERT_NE(utimes_fn, nullptr);
+  EXPECT_EQ(utimes_fn(nullptr, nullptr), Libs::LibKernel::KERNEL_ERROR_EFAULT);
+  EXPECT_EQ(utimes_fn("/utimes_rw/missing.bin", nullptr),
+            Libs::LibKernel::KERNEL_ERROR_ENOENT);
+  EXPECT_EQ(utimes_fn("/utimes_ro/sample.bin", nullptr),
+            Libs::LibKernel::KERNEL_ERROR_EROFS);
+
+  Libs::LibKernel::KernelTimeval bad_times[2]{{1700000000, 0},
+                                              {1700000000, 1'000'000}};
+  EXPECT_EQ(utimes_fn("/utimes_rw/sample.bin", bad_times),
+            Libs::LibKernel::KERNEL_ERROR_EINVAL);
+
+  Libs::LibKernel::KernelTimeval good_times[2]{{1700000000, 0},
+                                               {1700000123, 450000}};
+  EXPECT_EQ(utimes_fn("/utimes_rw/sample.bin", good_times), 0);
+
+  FS::Shutdown();
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
 }
 
 } // namespace
