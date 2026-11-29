@@ -291,7 +291,6 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		SuspendPm4();
 		return;
 	}
-	m_renderer.GetRenderExecutor().InvalidateRenderTargetCache();
 }
 
 template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, uint32_t, uint32_t,
@@ -306,7 +305,6 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 		SuspendPm4();
 	} else {
 		(*counter)--;
-		m_renderer.GetRenderExecutor().InvalidateRenderTargetCache();
 	}
 }
 
@@ -331,7 +329,6 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		}
 		return;
 	}
-	m_renderer.GetRenderExecutor().InvalidateRenderTargetCache();
 
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
@@ -402,7 +399,6 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	if (!decode_gds(dst_sel, dst_gds)) {
 		EXIT("unsupported dmaData destination selector 0x%02" PRIx8 "\n", dst_sel);
 	}
-	m_renderer.GetRenderExecutor().InvalidateRenderTargetCache();
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
 		buffer_cache.FillBuffer(
@@ -663,7 +659,6 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Commands: {
-			m_renderer.GetRenderExecutor().InvalidateRenderTargetCache();
 			cp.MarkBatchDirty();
 			struct ActiveCpScope {
 				GuestGpu& gpu;
@@ -1046,8 +1041,9 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	RecordDispatch();
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
-		const auto* args = reinterpret_cast<const vk::DispatchIndirectCommand*>(args_addr);
-		DispatchDirect(args->x, args->y, args->z, mode);
+		vk::DispatchIndirectCommand args;
+		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
+		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));

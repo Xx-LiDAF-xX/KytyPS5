@@ -624,7 +624,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	}
 	(void)m_texture_cache.ClearMeta(vaddr);
 	if (!IsRegionGpuModified(vaddr, size)) {
-		// Access the guest mapping so write faults invalidate cached buffers and images.
+		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
 		return;
@@ -960,39 +960,38 @@ bool BufferCache::StageAsyncWritebacks() {
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
 
-	const bool has_watched_pages = !watched_pages.Empty();
-	if (has_watched_pages) {
+	if (!watched_pages.Empty()) {
 		watched_pages.ForEach([this](uint64_t begin, uint64_t end) {
 			m_page_manager.UpdatePageWatchers<true, true>(begin, end - begin);
 			m_memory_tracker.UnmarkRegionAsGpuModified(begin, end - begin);
 		});
+	}
+	{
 		std::scoped_lock lock {m_write_back_mutex};
-		m_write_backs.push_back({std::move(watched_pages), m_scheduler.CurrentTick()});
+		m_write_backs.push_back(
+		    {std::move(candidate_pages), std::move(watched_pages), m_scheduler.CurrentTick()});
 		m_write_back_count.fetch_add(1, std::memory_order_release);
 	}
 
 	m_scheduler.DeferPriorityOperation(
-	    [this, total_size, has_watched_pages, items = std::move(items),
-	     download = std::move(download)] {
+	    [this, total_size, items = std::move(items), download = std::move(download)] {
 		    download.buffer->Invalidate(download.offset, total_size);
 		    for (const auto& item: items) {
 			    (void)Libs::LibKernel::Memory::TryWriteBacking(
 			        item.guest_addr, download.mapped + item.dst_offset, item.size);
 		    }
-		    if (has_watched_pages) {
-			    RangeSet pages;
-			    {
-				    std::scoped_lock lock {m_write_back_mutex};
-				    EXIT_IF(m_write_backs.empty());
-				    pages = m_write_backs.front().pages;
-			    }
-			    pages.ForEach([this](uint64_t begin, uint64_t end) {
-				    m_page_manager.UpdatePageWatchers<false, true>(begin, end - begin);
-			    });
+		    RangeSet pages;
+		    {
 			    std::scoped_lock lock {m_write_back_mutex};
-			    m_write_backs.pop_front();
-			    m_write_back_count.fetch_sub(1, std::memory_order_release);
+			    EXIT_IF(m_write_backs.empty());
+			    pages = std::move(m_write_backs.front().watched_pages);
 		    }
+		    pages.ForEach([this](uint64_t begin, uint64_t end) {
+			    m_page_manager.UpdatePageWatchers<false, true>(begin, end - begin);
+		    });
+		    std::scoped_lock lock {m_write_back_mutex};
+		    m_write_backs.pop_front();
+		    m_write_back_count.fetch_sub(1, std::memory_order_release);
 	    });
 	return true;
 }

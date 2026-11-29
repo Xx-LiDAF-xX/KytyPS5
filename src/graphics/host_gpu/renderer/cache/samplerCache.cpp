@@ -48,9 +48,16 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 
 	const bool aniso = is_aniso_filter(mag_filter) || is_aniso_filter(min_filter);
 	if (aniso) {
-		// Adapt anisotropic filtering dynamically to host GPU capabilities (up to 16x).
-		const float max_supported = m_graphics.physical_device_properties.limits.maxSamplerAnisotropy;
-		aniso_ratio = std::clamp(16.0f, 1.0f, max_supported);
+		switch (static_cast<Prospero::SamplerAnisoRatio>(r.MaxAnisoRatio())) {
+			case Prospero::SamplerAnisoRatio::kOne: aniso_ratio = 1.0f; break;
+			case Prospero::SamplerAnisoRatio::kTwo: aniso_ratio = 2.0f; break;
+			case Prospero::SamplerAnisoRatio::kFour: aniso_ratio = 4.0f; break;
+			case Prospero::SamplerAnisoRatio::kEight: aniso_ratio = 8.0f; break;
+			case Prospero::SamplerAnisoRatio::kSixteen: aniso_ratio = 16.0f; break;
+			default: EXIT("unknown max aniso ratio: %u\n", r.MaxAnisoRatio());
+		}
+		aniso_ratio = std::min(aniso_ratio,
+		                       m_graphics.physical_device_properties.limits.maxSamplerAnisotropy);
 	}
 
 	const auto mip_filter = r.MipFilter();

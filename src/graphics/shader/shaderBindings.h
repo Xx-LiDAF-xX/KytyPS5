@@ -60,7 +60,8 @@ struct ShaderBufferResource {
 	[[nodiscard]] uint64_t Base48() const {
 		return (fields[0] | (static_cast<uint64_t>(fields[1]) << 32u)) & 0xFFFFFFFFFFFFu;
 	}
-	[[nodiscard]] uint8_t                RawFormat() const { return (fields[3] >> 12u) & 0x7Fu; }
+	[[nodiscard]] bool     ResourceLevel() const { return ((fields[3] >> 24u) & 0x1u) != 0; }
+	[[nodiscard]] uint8_t  RawFormat() const { return (fields[3] >> 12u) & 0x7Fu; }
 	[[nodiscard]] Prospero::BufferFormat HardwareFormat() const {
 		const auto dfmt = (fields[3] >> 12u) & 0x0fu;
 		const auto nfmt = (fields[3] >> 16u) & 0x07u;
@@ -68,14 +69,22 @@ struct ShaderBufferResource {
 	}
 	[[nodiscard]] Prospero::BufferFormat Format() const {
 		const auto raw = RawFormat();
-		if (raw > 77u && raw < 128u) {
+		if (raw <= 77u) {
+			return static_cast<Prospero::BufferFormat>(raw);
+		}
+		if (raw == 113u) {
+			return Prospero::BufferFormat::k16_16SInt;
+		}
+		if (raw == 121u) {
+			return Prospero::BufferFormat::k16_16Float;
+		}
+		if (!ResourceLevel()) {
 			const auto hw = HardwareFormat();
 			if (hw != Prospero::BufferFormat::kInvalid) {
 				return hw;
 			}
-			return static_cast<Prospero::BufferFormat>(raw >> 2u);
 		}
-		return static_cast<Prospero::BufferFormat>(raw);
+		return static_cast<Prospero::BufferFormat>(raw >> 2u);
 	}
 	[[nodiscard]] uint8_t OutOfBounds() const { return (fields[3] >> 28u) & 0x3u; }
 	[[nodiscard]] uint8_t Type() const { return (fields[3] >> 30u) & 0x3u; }

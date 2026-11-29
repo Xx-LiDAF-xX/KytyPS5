@@ -64,14 +64,15 @@ uint64_t BuildStamp() {
 
 // What every record depends on besides its own fields; empty when the build is unknown.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
-	const auto stamp = BuildStamp();
+	constexpr uint32_t kStoreFormatVersion = 2;
+	const auto         stamp               = BuildStamp();
 	if (stamp == 0) {
 		return {};
 	}
 	// The vertex clamp rewrites the emitted SPIR-V, so its state must split the store.
 	bool vertex_clamp = std::getenv("KYTY_VERTEX_CLAMP") != nullptr;
 	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
+	IoAll(header, kStoreFormatVersion, stamp, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize, vertex_clamp);
 	return std::move(header.bytes);
 }

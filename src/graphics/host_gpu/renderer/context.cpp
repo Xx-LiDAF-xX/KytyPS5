@@ -23,7 +23,6 @@ void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || IsInvalid());
 	m_bound_graphics_state.Reset();
 	m_mdi_batcher.Reset();
-	m_context.GetRenderExecutor().InvalidateRenderTargetCache();
 	auto buffer = Handle();
 
 	vk::CommandBufferBeginInfo begin_info {};
@@ -106,7 +105,6 @@ void CommandBuffer::EndRendering() const {
 	}
 	Handle().endRendering();
 	m_rendering = false;
-	m_context.GetRenderExecutor().InvalidateRenderTargetCache();
 }
 
 } // namespace Libs::Graphics

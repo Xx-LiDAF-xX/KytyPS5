@@ -169,8 +169,10 @@ public:
 	struct GraphicsCommitExtra {
 		uint32_t                draw_dword_count = 0;
 		std::array<uint32_t, 5> draw_dwords {};
-		uint32_t                user_clip_planes = 0;
-		bool                    compute_mdi_info = false;
+		bool                    has_object_id            = false;
+		uint32_t                object_id                = 0;
+		uint32_t                user_clip_planes         = 0;
+		bool                    compute_mdi_info         = false;
 		bool                    has_precomputed_mdi_hash = false;
 		MdiHash128              precomputed_mdi_bindings_hash {};
 		MdiHash128              out_mdi_bindings_hash {};
@@ -208,7 +210,6 @@ public:
 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
 
 	void FlushMdi(CommandBuffer& buffer);
-	void InvalidateRenderTargetCache() noexcept { m_rt_cache.valid = false; }
 
 private:
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
@@ -278,25 +279,6 @@ private:
 		TextureCache::ImageDesc               desc {};
 	};
 
-	struct RenderTargetPassCache {
-		bool                                                       valid              = false;
-		uint64_t                                                   resolve_epoch      = 0;
-		uint32_t                                                   mrt_mask           = 0;
-		uint32_t                                                   render_target_mask = 0;
-		HW::AaConfig                                               aa_config {};
-		std::array<HW::RenderTarget, RENDER_COLOR_ATTACHMENTS_MAX> rt_regs {};
-		HW::DepthRenderTarget                                      depth_rt {};
-		HW::RenderControl                                          render_control {};
-		HW::DepthControl                                           depth_control {};
-		HW::StencilControl                                         stencil_control {};
-		HW::StencilMask                                            stencil_mask {};
-		float                                                      depth_clear_value   = 0.0f;
-		uint8_t                                                    stencil_clear_value = 0;
-		uint32_t                                                   color_count         = 0;
-		std::array<RenderColorInfo, RENDER_COLOR_ATTACHMENTS_MAX>  color_info {};
-		RenderDepthInfo                                            depth_info {};
-	};
-
 	RenderContext&                         m_context;
 	bool                                   m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                       m_graphics_bindings;
@@ -308,7 +290,6 @@ private:
 	std::vector<vk::WriteDescriptorSet>    m_descriptor_writes;
 	std::vector<uint64_t>                  m_descriptor_hash_words;
 	std::vector<ResolvedTextureCacheEntry> m_resolved_texture_cache {ResolvedTextureCacheSize};
-	RenderTargetPassCache                  m_rt_cache {};
 	vk::DescriptorSetLayout                m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                     m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                           m_pssr_pipeline          = nullptr;

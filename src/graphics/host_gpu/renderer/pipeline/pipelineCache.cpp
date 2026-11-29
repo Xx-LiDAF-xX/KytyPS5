@@ -832,9 +832,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	if (object_primitive_id) {
 		// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
-		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || mesh_active || tess_active ||
-		                     !pixel_active || (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
-		                     user_config.GetPrimType() != Prospero::PrimitiveType::kTriList);
+		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || !pixel_active ||
+		                     (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
+		                     (!mesh_active && user_config.GetPrimType() != Prospero::PrimitiveType::kTriList));
 		const auto& target = context.GetRenderTarget(7);
 		EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
 		                                                       target.info.channel_type)
@@ -843,6 +843,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
+		mesh.output_primitive_id = object_primitive_id;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
@@ -982,9 +983,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
-	ShaderRecompiler::IR::PushData::Window push_data {
-	    .begin = ShaderRecompiler::IR::PushData::GraphicsDrawDwords(mesh_active, object_primitive_id,
-	                                                                last_stage.user_clip_planes)};
+	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
+	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
 		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
 		for (const auto& output: pixel_module.info.info.outputs) {
@@ -1121,7 +1121,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const bool with_depth =
 	    depth.desc.view_info.format != vk::Format::eUndefined && static_cast<bool>(depth.image_id);
 	if (with_depth) {
-		const auto aspects       = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
+		const auto aspects       = depth.desc.view_info.aspect;
 		rendering.depth_format   = aspects & vk::ImageAspectFlagBits::eDepth
 		                               ? depth.desc.view_info.format
 		                               : vk::Format::eUndefined;
@@ -1191,13 +1191,21 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	// Publish any relink that finished since the last draw before this frame looks anything up.
 	PollPipelineLinks();
 
-	if (m_last_graphics_pipeline != nullptr && m_last_graphics_pipeline_key == key) {
-		if (m_last_graphics_pipeline->draws < LtoPromoteDraws) {
-			m_last_graphics_pipeline->draws++;
-			if (m_last_graphics_pipeline->draws == LtoPromoteDraws) {
-				QueuePipelineLink(key, *m_last_graphics_pipeline);
+	auto maybe_promote_lto = [&](Pipeline& target) {
+		// The first draws run on the fast link; promote once drawn enough times, and retry if
+		// an earlier attempt hit the outstanding-link throttle.
+		if (!target.lto_done && !target.lto_pending) {
+			if (target.draws < LtoPromoteDraws) {
+				target.draws++;
+			}
+			if (target.draws >= LtoPromoteDraws) {
+				QueuePipelineLink(key, target);
 			}
 		}
+	};
+
+	if (m_last_graphics_pipeline != nullptr && m_last_graphics_pipeline_key == key) {
+		maybe_promote_lto(*m_last_graphics_pipeline);
 		return *m_last_graphics_pipeline;
 	}
 
@@ -1206,14 +1214,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	m_last_graphics_pipeline     = &pipeline;
 	m_last_graphics_pipeline_key = key;
 	if (!inserted) {
-		// The first draws run on the fast link; a pipeline the title keeps drawing is worth the
-		// background relink, and one it never comes back to is not.
-		if (pipeline.draws < LtoPromoteDraws) {
-			pipeline.draws++;
-			if (pipeline.draws == LtoPromoteDraws) {
-				QueuePipelineLink(key, pipeline);
-			}
-		}
+		maybe_promote_lto(pipeline);
 		return pipeline;
 	}
 

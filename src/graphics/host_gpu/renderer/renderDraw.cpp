@@ -479,11 +479,12 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	if (depth.image_id) {
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
 		const auto& metadata   = depth.desc.info.metadata;
+		const auto  aspects    = depth.desc.view_info.aspect;
 		const bool meta_clear =
 		    metadata.kind == ImageMetadataKind::Htile &&
 		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
 		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || meta_clear)
+		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
 			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
 		// Apply pending clears to compressed stencil as well as depth.
 		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
@@ -533,7 +534,6 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		state.width               = std::min(state.width, depth.desc.info.extent.width);
 		state.height              = std::min(state.height, depth.desc.info.extent.height);
 		state.num_layers          = std::min(state.num_layers, view.layer_count);
-		const auto aspects        = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;
@@ -593,7 +593,6 @@ bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
 	const auto  mode = ctx.GetColorControl().mode;
 	if (mode == static_cast<uint8_t>(CbColorMode::EliminateFastClear)) {
 		FlushMdi(buffer);
-		InvalidateRenderTargetCache();
 		// FCE can precede any ordinary draw. Discover the target to materialize its native
 		// clear metadata before the expanded image is sampled.
 		RenderColorInfo target {};
@@ -1413,7 +1412,6 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		return false;
 	}
 	FlushMdi(buffer);
-	InvalidateRenderTargetCache();
 	auto& ucfg = buffer.GetUserConfig();
 	const auto& hw = buffer.GetRegisters();
 	auto&       depth = m_targets.depth;
@@ -1639,26 +1637,24 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    !occlusion_queries.IsOpen() && !graphics_debug_dump_enabled();
 
 	using ShaderRecompiler::IR::PushData;
-	const uint32_t draw_dword_count =
-	    PushData::GraphicsDrawDwords(mesh_active, state.ps_input_info.object_primitive_id);
+	const uint32_t                                    draw_dword_count =
+	    mesh_active ? PushData::MeshDrawDwordCount : 0u;
 	std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {};
-	if (draw_dword_count != 0) {
+	if (mesh_active) {
 		if (mesh_task) {
 			draw_data[0] = static_cast<uint32_t>(task_params);
 			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
-		} else if (mesh_active) {
+		} else {
 			draw_data = {draw.index_count,
 			             static_cast<uint32_t>(emit.vertex_offset),
 			             index_source.guest_element_size,
 			             static_cast<uint32_t>(mesh_indices),
 			             static_cast<uint32_t>(mesh_indices >> 32u)};
-		} else {
-			draw_data[0] = ucfg.GetObjectId();
 		}
 	}
 	const uint32_t user_clip_planes = vertex_stages.back().user_clip_planes;
-	const uint32_t object_id        =
-	    state.ps_input_info.object_primitive_id ? ucfg.GetObjectId() : 0u;
+	const bool     has_object_id    = state.ps_input_info.object_primitive_id;
+	const uint32_t object_id        = has_object_id ? ucfg.GetObjectId() : 0u;
 
 	MdiHash128 precomputed_hash {};
 	bool       precomputed_eligible = false;
@@ -1737,6 +1733,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	GraphicsCommitExtra gfx_extra {
 	    .draw_dword_count              = draw_dword_count,
 	    .draw_dwords                   = draw_data,
+	    .has_object_id                 = has_object_id,
+	    .object_id                     = object_id,
 	    .user_clip_planes              = user_clip_planes,
 	    .compute_mdi_info              = mdi_eligible_shape,
 	    .has_precomputed_mdi_hash      = precomputed_eligible,
@@ -1869,7 +1867,6 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
-		InvalidateRenderTargetCache();
 		ResetBindings();
 		return true;
 	}
@@ -1961,7 +1958,6 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
-		InvalidateRenderTargetCache();
 		ResetBindings();
 		return true;
 	}
@@ -2037,7 +2033,6 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 		return false;
 	}
 	FlushMdi(buffer);
-	InvalidateRenderTargetCache();
 
 	RenderColorInfo src {};
 	RenderColorInfo dst {};

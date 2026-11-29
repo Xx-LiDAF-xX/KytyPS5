@@ -48,6 +48,7 @@ constexpr uint32_t FormattedConstantBits(const BufferFormatInfo& info, Formatted
 	return info.type == ComponentType::Uint || info.type == ComponentType::Sint ? 1u : 0x3f800000u;
 }
 
+// Decodes legacy GFX8/GFX9 (RESOURCE_LEVEL == 0) dfmt/nfmt pairs into Prospero::BufferFormat.
 constexpr Prospero::BufferFormat DecodeGfx10BufferFormat(uint32_t dfmt, uint32_t nfmt) {
 	switch (dfmt) {
 		case 1: // 8-bit
@@ -99,18 +100,7 @@ constexpr Prospero::BufferFormat DecodeGfx10BufferFormat(uint32_t dfmt, uint32_t
 				case 7: return Prospero::BufferFormat::k16_16Float;
 				default: return Prospero::BufferFormat::kInvalid;
 			}
-		case 6: // 11_11_10
-			switch (nfmt) {
-				case 0: return Prospero::BufferFormat::k11_11_10UNorm;
-				case 1: return Prospero::BufferFormat::k11_11_10SNorm;
-				case 2: return Prospero::BufferFormat::k11_11_10UScaled;
-				case 3: return Prospero::BufferFormat::k11_11_10SScaled;
-				case 4: return Prospero::BufferFormat::k11_11_10UInt;
-				case 5: return Prospero::BufferFormat::k11_11_10SInt;
-				case 7: return Prospero::BufferFormat::k11_11_10Float;
-				default: return Prospero::BufferFormat::kInvalid;
-			}
-		case 7: // 10_11_11
+		case 6: // 10_11_11
 			switch (nfmt) {
 				case 0: return Prospero::BufferFormat::k10_11_11UNorm;
 				case 1: return Prospero::BufferFormat::k10_11_11SNorm;
@@ -121,17 +111,18 @@ constexpr Prospero::BufferFormat DecodeGfx10BufferFormat(uint32_t dfmt, uint32_t
 				case 7: return Prospero::BufferFormat::k10_11_11Float;
 				default: return Prospero::BufferFormat::kInvalid;
 			}
-		case 8: // 2_10_10_10
+		case 7: // 11_11_10
 			switch (nfmt) {
-				case 0: return Prospero::BufferFormat::k2_10_10_10UNorm;
-				case 1: return Prospero::BufferFormat::k2_10_10_10SNorm;
-				case 2: return Prospero::BufferFormat::k2_10_10_10UScaled;
-				case 3: return Prospero::BufferFormat::k2_10_10_10SScaled;
-				case 4: return Prospero::BufferFormat::k2_10_10_10UInt;
-				case 5: return Prospero::BufferFormat::k2_10_10_10SInt;
+				case 0: return Prospero::BufferFormat::k11_11_10UNorm;
+				case 1: return Prospero::BufferFormat::k11_11_10SNorm;
+				case 2: return Prospero::BufferFormat::k11_11_10UScaled;
+				case 3: return Prospero::BufferFormat::k11_11_10SScaled;
+				case 4: return Prospero::BufferFormat::k11_11_10UInt;
+				case 5: return Prospero::BufferFormat::k11_11_10SInt;
+				case 7: return Prospero::BufferFormat::k11_11_10Float;
 				default: return Prospero::BufferFormat::kInvalid;
 			}
-		case 9: // 10_10_10_2
+		case 8: // 10_10_10_2
 			switch (nfmt) {
 				case 0: return Prospero::BufferFormat::k10_10_10_2UNorm;
 				case 1: return Prospero::BufferFormat::k10_10_10_2SNorm;
@@ -140,6 +131,16 @@ constexpr Prospero::BufferFormat DecodeGfx10BufferFormat(uint32_t dfmt, uint32_t
 				case 4: return Prospero::BufferFormat::k10_10_10_2UInt;
 				case 5: return Prospero::BufferFormat::k10_10_10_2SInt;
 				case 7: return Prospero::BufferFormat::k10_10_10_2Float;
+				default: return Prospero::BufferFormat::kInvalid;
+			}
+		case 9: // 2_10_10_10
+			switch (nfmt) {
+				case 0: return Prospero::BufferFormat::k2_10_10_10UNorm;
+				case 1: return Prospero::BufferFormat::k2_10_10_10SNorm;
+				case 2: return Prospero::BufferFormat::k2_10_10_10UScaled;
+				case 3: return Prospero::BufferFormat::k2_10_10_10SScaled;
+				case 4: return Prospero::BufferFormat::k2_10_10_10UInt;
+				case 5: return Prospero::BufferFormat::k2_10_10_10SInt;
 				default: return Prospero::BufferFormat::kInvalid;
 			}
 		case 10: // 8_8_8_8

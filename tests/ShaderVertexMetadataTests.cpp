@@ -130,12 +130,53 @@ void TestGfx10BufferFormatDecoding() {
 	      "dfmt 5, nfmt 0 should decode to k16_16UNorm");
 	Check(DecodeGfx10BufferFormat(5, 7) == Prospero::BufferFormat::k16_16Float,
 	      "dfmt 5, nfmt 7 should decode to k16_16Float");
+	Check(DecodeGfx10BufferFormat(6, 0) == Prospero::BufferFormat::k10_11_11UNorm,
+	      "dfmt 6, nfmt 0 should decode to k10_11_11UNorm");
+	Check(DecodeGfx10BufferFormat(7, 7) == Prospero::BufferFormat::k11_11_10Float,
+	      "dfmt 7, nfmt 7 should decode to k11_11_10Float");
+	Check(DecodeGfx10BufferFormat(8, 0) == Prospero::BufferFormat::k10_10_10_2UNorm,
+	      "dfmt 8, nfmt 0 should decode to k10_10_10_2UNorm");
+	Check(DecodeGfx10BufferFormat(9, 0) == Prospero::BufferFormat::k2_10_10_10UNorm,
+	      "dfmt 9, nfmt 0 should decode to k2_10_10_10UNorm");
 	Check(DecodeGfx10BufferFormat(10, 0) == Prospero::BufferFormat::k8_8_8_8UNorm,
 	      "dfmt 10, nfmt 0 should decode to k8_8_8_8UNorm");
 	Check(DecodeGfx10BufferFormat(12, 0) == Prospero::BufferFormat::k16_16_16_16UNorm,
 	      "dfmt 12, nfmt 0 should decode to k16_16_16_16UNorm");
 	Check(DecodeGfx10BufferFormat(14, 7) == Prospero::BufferFormat::k32_32_32_32Float,
 	      "dfmt 14, nfmt 7 should decode to k32_32_32_32Float");
+
+	// All native Prospero::BufferFormat enums (1..77) must round-trip untouched regardless of
+	// RESOURCE_LEVEL so k8_8_8_8UNorm/SNorm/UInt/k2_10_10_10UNorm are never corrupted into
+	// colliding legacy GCN dfmt/nfmt encodings.
+	for (uint32_t raw = 1; raw <= 77; ++raw) {
+		const auto expected = static_cast<Prospero::BufferFormat>(raw);
+		for (uint32_t level = 0; level <= 1; ++level) {
+			ShaderBufferResource native_res {};
+			native_res.fields[3] = (raw << 12u) | (level << 24u);
+			Check(native_res.Format() == expected,
+			      "native Prospero::BufferFormat must never be altered by Format()");
+		}
+	}
+
+	// Out-of-range raw formats still map explicit leaked VertexAttribFormat values or legacy
+	// GFX8/GFX9 (RESOURCE_LEVEL == 0) encodings when valid.
+	{
+		ShaderBufferResource r113 {};
+		r113.fields[3] = 113u << 12u;
+		Check(r113.Format() == Prospero::BufferFormat::k16_16SInt,
+		      "raw 113 should decode to k16_16SInt");
+
+		ShaderBufferResource r121 {};
+		r121.fields[3] = (121u << 12u) | (1u << 24u);
+		Check(r121.Format() == Prospero::BufferFormat::k16_16Float,
+		      "raw 121 should decode to k16_16Float");
+
+		ShaderBufferResource legacy_hw {};
+		// dfmt=14 (32_32_32_32), nfmt=7 (Float) => raw = (7 << 4) | 14 = 126 (> 77), level = 0
+		legacy_hw.fields[3] = 126u << 12u;
+		Check(legacy_hw.Format() == Prospero::BufferFormat::k32_32_32_32Float,
+		      "legacy RESOURCE_LEVEL=0 raw 126 should decode via dfmt/nfmt");
+	}
 
 	// HardwareFormat on ShaderBufferResource
 	ShaderBufferResource res {};
