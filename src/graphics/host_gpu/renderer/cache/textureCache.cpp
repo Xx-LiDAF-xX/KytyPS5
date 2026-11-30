@@ -479,7 +479,14 @@ void TextureCache::ArmPendingReadWatchers() {
 	}
 	for (const auto id: m_pending_read_track) {
 		auto* image = m_slot_images.try_get(id);
-		if (image != nullptr && image->registered && image->SafeToDownload()) {
+		if (image == nullptr || !image->registered || image->depth_id) {
+			continue;
+		}
+		if (image->IsMaybeCpuDirty()) {
+			TrackImage(id);
+			image->ResolveMaybeCpuHash(image->HashGuestEdges());
+		}
+		if (image->SafeToDownload()) {
 			TrackImageRead(id);
 		}
 	}
@@ -1406,6 +1413,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		    record.stencil_subresources != depth.stencil_subresources) {
 			m_resolve_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
+		m_pending_read_track.erase(association);
+		UntrackImageRead(association);
 		record.info                 = plane;
 		record.depth_id             = depth_id;
 		record.stencil_subresources = depth.stencil_subresources;
@@ -2361,8 +2370,10 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 		const auto image_end   = owner.info.data.End();
 		if (page_end < image_end) {
 			UntrackImageHead(id);
+			owner.MarkMaybeCpuDirty();
 		} else if (image_begin < page_begin) {
 			UntrackImageTail(id);
+			owner.MarkMaybeCpuDirty();
 		} else {
 			MarkAsMaybeDirty(id, owner);
 		}

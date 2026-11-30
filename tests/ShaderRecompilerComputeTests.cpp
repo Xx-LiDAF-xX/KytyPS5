@@ -5079,6 +5079,57 @@ public:
                     partial_head[2] == written[2] &&
                     partial_head[3] == written[3] && sibling_read == written,
                 "a partial CPU write or shared-page write lost GPU texels");
+
+        // A byte-disjoint CPU store on a queued image's page before GL2_WB
+        // marks it maybe-dirty; ArmPendingReadWatchers must still arm read
+        // tracking when the image edges are unchanged (whether refreshed earlier
+        // or resolved at the writeback boundary).
+        constexpr uint64_t pre_wb_address = fault_base + 0x14000;
+        const auto pre_wb_image =
+            shader_write(pre_wb_address, {8, 8, 1}, linear);
+        const auto pre_wb_refreshed =
+            shader_write(pre_wb_address + 0x1000, {8, 8, 1}, linear);
+        std::memcpy(reinterpret_cast<void *>(pre_wb_address + 0xc00),
+                    &cpu_patch, sizeof(cpu_patch));
+        std::memcpy(reinterpret_cast<void *>(pre_wb_address + 0x1c00),
+                    &cpu_patch, sizeof(cpu_patch));
+        const bool pre_wb_maybe_dirty =
+            texture_cache.GetImage(pre_wb_image).IsMaybeCpuDirty() &&
+            texture_cache.GetImage(pre_wb_refreshed).IsMaybeCpuDirty();
+        texture_cache.UpdateImage(pre_wb_refreshed);
+        Pm4Execution pre_wb_execution;
+        (void)processor->Process(pre_wb_execution, enrolled_packet);
+        std::array<uint32_t, 4> pre_wb_read{};
+        std::array<uint32_t, 4> pre_wb_refreshed_read{};
+        std::memcpy(pre_wb_read.data(),
+                    reinterpret_cast<const void *>(pre_wb_address),
+                    sizeof(pre_wb_read));
+        std::memcpy(pre_wb_refreshed_read.data(),
+                    reinterpret_cast<const void *>(pre_wb_address + 0x1000),
+                    sizeof(pre_wb_refreshed_read));
+        Require("GpuCommandLane",
+                "on-demand readback survives pre-writeback shared-page store",
+                pre_wb_maybe_dirty &&
+                    texture_cache.GetImage(pre_wb_image).SafeToDownload() &&
+                    pre_wb_read == written && pre_wb_refreshed_read == written,
+                "a pre-writeback shared-page store dropped read tracking");
+
+        // An older GPU-dirty BufferCache range under a newer GPU-written
+        // image must not clobber the materialized image on a guest CPU read.
+        constexpr uint64_t superseded_address = fault_base + 0x18000;
+        auto superseded_buffer =
+            buffer_cache.ObtainBuffer(superseded_address, 16, true, false);
+        Require("GpuCommandLane", "superseded buffer setup",
+                superseded_buffer.first != nullptr,
+                "failed to create the older GPU buffer");
+        superseded_buffer.first->Fill(superseded_buffer.second, 16, stale[0]);
+        texture_cache.InvalidateMemoryFromGPU(superseded_address, 16);
+        (void)shader_write(superseded_address, {8, 8, 1}, linear);
+        Require("GpuCommandLane",
+                "on-demand readback supersedes older GPU buffer",
+                release(1u << 9u, superseded_address, written),
+                "an older GPU buffer overwrote a newer GPU image on CPU read");
+
         TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
         // With storage readback too, linear readback still queues a rewrite,
         // and a GL2 writeback copies it back.

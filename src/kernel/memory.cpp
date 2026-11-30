@@ -811,13 +811,13 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
 			return false;
 		}
-		auto& textures = GetGpuResources().GetTextureCache();
-		if (textures.HasGpuDirtyBytes(vaddr, size)) {
-			(void)textures.ReadMemory(vaddr, size);
-		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			buffers.ReadMemory(vaddr, size);
+		}
+		auto& textures = GetGpuResources().GetTextureCache();
+		if (textures.HasGpuDirtyBytes(vaddr, size)) {
+			(void)textures.ReadMemory(vaddr, size);
 		}
 		if (const auto wb_tick =
 		        std::max(textures.WriteBackTick(vaddr, size), buffers.WriteBackTick(vaddr, size));
