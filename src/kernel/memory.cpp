@@ -819,6 +819,13 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			buffers.ReadMemory(vaddr, size);
 		}
+		if (const auto wb_tick =
+		        std::max(textures.WriteBackTick(vaddr, size), buffers.WriteBackTick(vaddr, size));
+		    wb_tick != 0) {
+			auto& scheduler = GetGpuResources().GetCommandScheduler();
+			scheduler.Wait(wb_tick);
+			scheduler.WaitPriorityOperations(wb_tick);
+		}
 	}
 	return TryReadBacking(vaddr, data, size);
 }

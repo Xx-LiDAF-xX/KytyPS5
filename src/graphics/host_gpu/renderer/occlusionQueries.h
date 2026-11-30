@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -17,14 +18,25 @@ struct GraphicContext;
 constexpr uint32_t OCCLUSION_QUERY_DBS   = 16;
 constexpr uint64_t OCCLUSION_QUERY_READY = 1ull << 63u;
 
-// A dump of the running count, all of it in DB 0. A begin also clears its end counters.
+// A dump of the running count, all of it in DB 0. A begin also clears its end counters before
+// setting the begin ready bits; an end writes the last DB ready bit after DB 0's counter lands.
 inline void WriteZPassCounters(volatile uint64_t* results, uint64_t samples, bool begin) {
-	for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
-		results[db * 2] = OCCLUSION_QUERY_READY | (db == 0 ? samples : 0);
-		if (begin) {
+	if (begin) {
+		for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
 			results[db * 2 + 1] = 0;
 		}
+		std::atomic_thread_fence(std::memory_order_release);
+		for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
+			results[db * 2] = OCCLUSION_QUERY_READY | (db == 0 ? samples : 0);
+		}
+		return;
 	}
+	for (uint32_t db = 0; db + 1 < OCCLUSION_QUERY_DBS; db++) {
+		results[db * 2] = OCCLUSION_QUERY_READY | (db == 0 ? samples : 0);
+	}
+	std::atomic_thread_fence(std::memory_order_release);
+	results[(OCCLUSION_QUERY_DBS - 1) * 2] =
+	    OCCLUSION_QUERY_READY | (OCCLUSION_QUERY_DBS == 1 ? samples : 0);
 }
 
 // The guest's z-pass counters from host occlusion queries: a draw counts its samples while a guest
@@ -37,6 +49,7 @@ public:
 
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 	[[nodiscard]] bool IsOpen() const noexcept { return m_open > 0; }
+	[[nodiscard]] bool Empty() const noexcept { return m_dumps.empty(); }
 
 	// In the draw's rendering: the query that counts its samples, or -1.
 	[[nodiscard]] int32_t Begin(vk::CommandBuffer command) {

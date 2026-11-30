@@ -130,7 +130,7 @@ public:
 		}
 
 		const auto* params = static_cast<const AjmDecAt9InitializeParameters*>(codec_parameters);
-		if (!InitializeConfig(params->config_data, &result)) {
+		if (!InitializeConfig(params->config_data, &result, true)) {
 			return result;
 		}
 
@@ -146,7 +146,7 @@ public:
 
 		if (m_has_config) {
 			auto result = MakeResult();
-			(void)InitializeConfig(m_config_data, &result);
+			(void)InitializeConfig(m_config_data, &result, false);
 		}
 	}
 
@@ -319,7 +319,8 @@ private:
 		return (m_is_initialized ? m_superframe_bytes_remain : 0);
 	}
 
-	bool InitializeConfig(const uint8_t* config_data, AjmDecodeResult* result) {
+	bool InitializeConfig(const uint8_t* config_data, AjmDecodeResult* result,
+	                      bool log_init = true) {
 		if (config_data == nullptr || result == nullptr) {
 			return false;
 		}
@@ -370,10 +371,12 @@ private:
 		                        ? m_codec_info.frameSamples * AjmBytesPerSample(m_sample_encoding)
 		                        : 0);
 
-		LOGF("AJM ATRAC9 initialized: %d Hz, %d ch, frame_samples=%d, superframe=%d bytes/%d "
-		     "frames\n",
-		     m_codec_info.samplingRate, m_codec_info.channels, m_codec_info.frameSamples,
-		     m_codec_info.superframeSize, m_codec_info.framesInSuperframe);
+		if (log_init) {
+			LOGF("AJM ATRAC9 initialized: %d Hz, %d ch, frame_samples=%d, superframe=%d bytes/%d "
+			     "frames\n",
+			     m_codec_info.samplingRate, m_codec_info.channels, m_codec_info.frameSamples,
+			     m_codec_info.superframeSize, m_codec_info.framesInSuperframe);
+		}
 
 		return true;
 	}

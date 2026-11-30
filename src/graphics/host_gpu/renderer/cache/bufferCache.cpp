@@ -315,6 +315,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		if (!CommandScheduler::InDeferredOperation()) {
 			m_scheduler.PopPendingOperations();
 		}
+		if (const auto wb_tick = WriteBackTick(vaddr, size); wb_tick != 0) {
+			m_scheduler.Wait(wb_tick);
+			m_scheduler.WaitPriorityOperations(wb_tick);
+		}
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
@@ -327,6 +331,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 			                          buffer.CpuAddress() + buffer.Size());
+			if (const auto win_wb_tick = WriteBackTick(start, end - start); win_wb_tick != 0) {
+				m_scheduler.Wait(win_wb_tick);
+				m_scheduler.WaitPriorityOperations(win_wb_tick);
+			}
 			if (!caller_gpu_thread && !m_texture_cache.IsMeta(vaddr)) {
 				const auto async_begin =
 				    std::max(Common::AlignDown(vaddr, CACHING_PAGESIZE), buffer.CpuAddress());
@@ -544,6 +552,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	                        (!is_texel_buffer || !m_texture_cache.FindImageFromRange(vaddr, size)) &&
 	                        size <= CACHING_PAGESIZE &&
 	                        !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+	                        WriteBackTick(vaddr, size) == 0 &&
 	                        m_memory_tracker.IsRegionCpuModified(vaddr, size);
 	if (can_stream) {
 		// Within one draw window the guest has no signal to rewrite the range. A copy made in this
@@ -595,7 +604,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 			return {&buffer, buffer.Offset(vaddr)};
 		}
 	}
-	if (IsRegionGpuModified(vaddr, size)) {
+	if (IsRegionGpuModified(vaddr, size) || WriteBackTick(vaddr, size) != 0) {
 		return ObtainBuffer(vaddr, size, false, false);
 	}
 
@@ -623,7 +632,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
 	(void)m_texture_cache.ClearMeta(vaddr);
-	if (!IsRegionGpuModified(vaddr, size)) {
+	if (!IsRegionGpuModified(vaddr, size) && WriteBackTick(vaddr, size) == 0) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
@@ -655,7 +664,8 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		return;
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
-	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+	    !IsRegionGpuModified(src_vaddr, size) && WriteBackTick(dst_vaddr, size) == 0 &&
+	    WriteBackTick(src_vaddr, size) == 0 && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		return;

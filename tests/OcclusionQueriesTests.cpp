@@ -44,8 +44,17 @@ void TestCounters() {
 	// A begin clears the end a previous query wrote late, so the query is not ready until its own.
 	WriteZPassCounters(results.data(), 142, true);
 	CHECK(Passed(results) == -1);
+	for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
+		CHECK((results[db * 2] & OCCLUSION_QUERY_READY) != 0);
+		CHECK(results[db * 2 + 1] == 0);
+	}
 	WriteZPassCounters(results.data() + 1, 150, false);
 	CHECK(Passed(results) == 8);
+	for (uint32_t db = 0; db < OCCLUSION_QUERY_DBS; db++) {
+		CHECK((results[db * 2 + 1] & OCCLUSION_QUERY_READY) != 0);
+		CHECK((db == 0 ? (results[db * 2 + 1] & ~OCCLUSION_QUERY_READY) == 150
+		               : (results[db * 2 + 1] & ~OCCLUSION_QUERY_READY) == 0));
+	}
 }
 } // namespace
 

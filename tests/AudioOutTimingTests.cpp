@@ -328,6 +328,40 @@ void TestSynchronizedBatchAndInactivePorts() {
 	      "a device without PCM disabled fallback pacing");
 }
 
+void TestLateJoiningPortPrimingInSynchronizedBatch() {
+	Fixture            f;
+	const auto         main    = f.Open(512);
+	const auto         spatial = f.Open(512);
+	std::vector<float> spatial_pcm(512 * 2, 0.25f);
+	for (int i = 0; i < 4; i++) {
+		f.Output(main);
+	}
+
+	// Full omission gap: spatial joins unprimed into an already-primed batch.
+	Audio::OutputParam batch[] {{spatial, spatial_pcm.data()}, {main, f.pcm.data()}};
+	f.audio.AudioOutOutputs(batch, 2);
+	Check(streams[1]->pcm.size() == spatial_pcm.size() * sizeof(float) &&
+	          std::memcmp(streams[1]->pcm.data(), spatial_pcm.data(), streams[1]->pcm.size()) == 0,
+	      "late-joining port padding corrupted final PCM grain");
+	int main_queued =
+	    Fake::GetAudioStreamQueued(reinterpret_cast<SDL_AudioStream*>(streams[0].get()));
+	int spatial_queued =
+	    Fake::GetAudioStreamQueued(reinterpret_cast<SDL_AudioStream*>(streams[1].get()));
+	Check(spatial_queued >= 2 * 512 * 8 && std::abs(spatial_queued - main_queued) <= 8,
+	      "late-joining port failed to prime to active batch peer cushion");
+
+	// Partial omission gap: spatial misses 2 single-port grains (remaining above 1 grain) then rejoins.
+	f.Output(main);
+	f.Output(main);
+	f.audio.AudioOutOutputs(batch, 2);
+	main_queued =
+	    Fake::GetAudioStreamQueued(reinterpret_cast<SDL_AudioStream*>(streams[0].get()));
+	spatial_queued =
+	    Fake::GetAudioStreamQueued(reinterpret_cast<SDL_AudioStream*>(streams[1].get()));
+	Check(spatial_queued >= 2 * 512 * 8 && std::abs(spatial_queued - main_queued) <= 8,
+	      "partially drained port did not realign with active batch peer");
+}
+
 void TestFallbackUsesEachPortsPeriod() {
 	Fixture f;
 	fail_open                     = true;
@@ -538,6 +572,7 @@ int main() {
 	TestFallbackClockAndLongGap();
 	TestAsyncDoesNotAccumulateDeadlines();
 	TestSynchronizedBatchAndInactivePorts();
+	TestLateJoiningPortPrimingInSynchronizedBatch();
 	TestFallbackUsesEachPortsPeriod();
 	TestFailedQueueUsesFallbackClock();
 	TestControllerSpeakerPacing();

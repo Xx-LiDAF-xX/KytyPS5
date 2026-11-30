@@ -532,6 +532,13 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_queue_mutex.Lock();
 					continue;
 				}
+				if (gpu->m_gfx_cp != nullptr && !gpu->m_renderer.GetOcclusionQueries().Empty()) {
+					gpu->m_processing = true;
+					gpu->m_queue_mutex.Unlock();
+					gpu->m_renderer.GetOcclusionQueries().Publish(true);
+					gpu->m_queue_mutex.Lock();
+					continue;
+				}
 				gpu->m_processing = false;
 				gpu->m_idle.SignalAll();
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
@@ -849,7 +856,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			m_renderer.GetOcclusionQueries().Publish(false);
+			m_renderer.GetOcclusionQueries().Publish(wait_op == 0);
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
 			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
@@ -1095,8 +1102,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		return;
 	}
 
-	// Harvest completed occlusion counters without stalling the CPU on intermediate releases.
-	m_renderer.GetOcclusionQueries().Publish(false);
+	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
+	m_renderer.GetOcclusionQueries().Publish(true);
 
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
@@ -1109,7 +1116,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		    GuestRange {vaddr, size}.Valid() &&
 		    (buffers.IsRegionGpuModified(vaddr, size) ||
 		     textures.IsRegionGpuModified(vaddr, size)) &&
-		    !buffers.HasGpuDirtyBytes(vaddr, size) && !textures.HasGpuDirtyBytes(vaddr, size);
+		    !buffers.HasGpuDirtyBytes(vaddr, size) && !textures.HasGpuDirtyBytes(vaddr, size) &&
+		    buffers.WriteBackTick(vaddr, size) == 0 && textures.WriteBackTick(vaddr, size) == 0;
 		if (!beside_gpu_bytes || !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
 		}
@@ -1245,7 +1253,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	ClearBatchState();
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushMdi(command);
-	m_renderer.GetOcclusionQueries().Publish(false);
+	m_renderer.GetOcclusionQueries().Publish(true);
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	(void)m_renderer.GetBufferCache().StageAsyncWritebacks();
 	GetScheduler().DeferPriorityOperation(

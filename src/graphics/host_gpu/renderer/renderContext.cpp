@@ -69,16 +69,15 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return false;
 	}
 	// The access retries once the image or buffer write-backs over its page land.
-	if (WaitWriteBacks(fault_vaddr, fault_size) && access != PageFaultAccess::Write) {
-		return true;
-	}
+	const bool waited_writeback = WaitWriteBacks(fault_vaddr, fault_size);
 	if (access == PageFaultAccess::Write) {
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
 		const bool image_read = m_texture_cache.ReadMemory(fault_vaddr, fault_size);
-		if (!image_read || m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+		if (m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size) ||
+		    (!image_read && !waited_writeback)) {
 			m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 		}
 	}

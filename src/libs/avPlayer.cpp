@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 extern "C" {
@@ -540,6 +541,17 @@ public:
 		available.notify_all();
 		return value;
 	}
+	template <typename Predicate>
+	std::optional<T> TryPopIfPair(Predicate&& predicate) {
+		std::lock_guard lock(mutex);
+		if (queue.size() < 2 || !std::forward<Predicate>(predicate)(queue[0], queue[1])) {
+			return std::nullopt;
+		}
+		auto value = std::move(queue.front());
+		queue.pop_front();
+		available.notify_all();
+		return value;
+	}
 	std::optional<T> WaitPop(const std::atomic_bool& stop) {
 		std::unique_lock lock(mutex);
 		available.wait(lock, [&] { return stop || !queue.empty(); });
@@ -678,7 +690,7 @@ public:
 	Source(AvPlayerMemAllocator m, AvPlayerFileReplacement f, AvPlayerEventReplacement e,
 	       int32_t video_buffers, bool vdec2, uint32_t demux_buffer_size)
 	    : mem(m), file(f), event(e),
-	      max_video_buffers(std::clamp(video_buffers <= 0 ? 2 : video_buffers, 2, 16)),
+	      max_video_buffers(std::clamp(video_buffers <= 0 ? 3 : video_buffers, 2, 16)),
 	      use_vdec2(vdec2),
 	      video_packets(
 	          std::clamp(demux_buffer_size == 0 ? AVPLAYER_DEMUX_BUFFER_DEFAULT : demux_buffer_size,
@@ -967,6 +979,21 @@ public:
 		if (paused && !deliver_seek_frame) {
 			return false;
 		}
+		if (!deliver_seek_frame && sync_mode == 0 && audio_id.has_value()) {
+			const auto now = CurrentTimeNoLock();
+			if (now > 0) {
+				while (auto stale = video_frames.TryPopIfPair([&](const ReadyFrame& oldest,
+				                                                  const ReadyFrame& next) {
+					       return oldest.timestamp_offset == next.timestamp_offset &&
+					              oldest.info.time_stamp + oldest.timestamp_offset + 50 < now &&
+					              next.info.time_stamp + next.timestamp_offset <= now;
+				       })) {
+					if (stale->buffer) {
+						video_buffers.Push(std::move(stale->buffer));
+					}
+				}
+			}
+		}
 		auto frame = video_frames.TryPopIf([&](const ReadyFrame& candidate) {
 			if (deliver_seek_frame || sync_mode != 0) {
 				return true;
@@ -1071,6 +1098,9 @@ private:
 			sws_freeContext(sws);
 			sws = nullptr;
 		}
+		if (sws_frame != nullptr) {
+			av_frame_free(&sws_frame);
+		}
 		sws_src_width  = 0;
 		sws_src_height = 0;
 		sws_src_format = AV_PIX_FMT_NONE;
@@ -1137,8 +1167,26 @@ private:
 		if (c == nullptr) {
 			return false;
 		}
-		if (avcodec_parameters_to_context(c, s->codecpar) < 0 ||
-		    avcodec_open2(c, dec, nullptr) < 0) {
+		if (avcodec_parameters_to_context(c, s->codecpar) < 0) {
+			avcodec_free_context(&c);
+			return false;
+		}
+		if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+			const unsigned hw      = std::thread::hardware_concurrency();
+			const int      threads = static_cast<int>(std::clamp(hw > 0 ? hw / 2u : 4u, 2u, 8u));
+			if ((dec->capabilities & (AV_CODEC_CAP_FRAME_THREADS | AV_CODEC_CAP_SLICE_THREADS)) !=
+			    0) {
+				c->thread_count = threads;
+				c->thread_type  = 0;
+				if ((dec->capabilities & AV_CODEC_CAP_FRAME_THREADS) != 0) {
+					c->thread_type |= FF_THREAD_FRAME;
+				}
+				if ((dec->capabilities & AV_CODEC_CAP_SLICE_THREADS) != 0) {
+					c->thread_type |= FF_THREAD_SLICE;
+				}
+			}
+		}
+		if (avcodec_open2(c, dec, nullptr) < 0) {
 			avcodec_free_context(&c);
 			return false;
 		}
@@ -1517,20 +1565,11 @@ private:
 		    size > buffer->Size()) {
 			return false;
 		}
-		AVFrame* nv12 = src;
-		AVFrame* tmp  = nullptr;
+		auto*    dst           = buffer->Get();
+		auto*    c             = dst + static_cast<size_t>(pitch) * h;
+		AVFrame* nv12          = src;
+		bool     direct_scaled = false;
 		if (src->format != AV_PIX_FMT_NV12) {
-			tmp = av_frame_alloc();
-			if (tmp == nullptr) {
-				return false;
-			}
-			tmp->format = AV_PIX_FMT_NV12;
-			tmp->width  = src->width;
-			tmp->height = src->height;
-			if (av_frame_get_buffer(tmp, 0) < 0) {
-				av_frame_free(&tmp);
-				return false;
-			}
 			if (sws == nullptr || sws_src_width != src->width || sws_src_height != src->height ||
 			    sws_src_format != src->format) {
 				if (sws != nullptr) {
@@ -1544,25 +1583,50 @@ private:
 				sws_src_format = src->format;
 			}
 			if (sws == nullptr) {
-				av_frame_free(&tmp);
 				return false;
 			}
-			if (sws_scale(sws, src->data, src->linesize, 0, src->height, tmp->data,
-			              tmp->linesize) != src->height) {
-				av_frame_free(&tmp);
-				return false;
+			const bool can_direct_scale = (reinterpret_cast<uintptr_t>(dst) & 31u) == 0 &&
+			                              (reinterpret_cast<uintptr_t>(c) & 31u) == 0 &&
+			                              (pitch & 31u) == 0 &&
+			                              pitch >= static_cast<uint32_t>(src->width);
+			if (can_direct_scale) {
+				uint8_t* dst_data[4]     = {dst, c, nullptr, nullptr};
+				int      dst_linesize[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
+				if (sws_scale(sws, src->data, src->linesize, 0, src->height, dst_data,
+				              dst_linesize) != src->height) {
+					return false;
+				}
+				direct_scaled = true;
+			} else {
+				if (sws_frame == nullptr) {
+					sws_frame = av_frame_alloc();
+					if (sws_frame == nullptr) {
+						return false;
+					}
+				}
+				if (sws_frame->data[0] == nullptr || sws_frame->width != src->width ||
+				    sws_frame->height != src->height || sws_frame->format != AV_PIX_FMT_NV12) {
+					av_frame_unref(sws_frame);
+					sws_frame->format = AV_PIX_FMT_NV12;
+					sws_frame->width  = src->width;
+					sws_frame->height = src->height;
+					if (av_frame_get_buffer(sws_frame, 0) < 0) {
+						av_frame_unref(sws_frame);
+						return false;
+					}
+				}
+				if (sws_scale(sws, src->data, src->linesize, 0, src->height, sws_frame->data,
+				              sws_frame->linesize) != src->height) {
+					return false;
+				}
+				nv12 = sws_frame;
 			}
-			nv12 = tmp;
 		}
-		if (nv12->data[0] == nullptr || nv12->data[1] == nullptr ||
-		    nv12->linesize[0] < src->width || nv12->linesize[1] < src->width) {
-			if (tmp != nullptr) {
-				av_frame_free(&tmp);
-			}
+		if (!direct_scaled &&
+		    (nv12->data[0] == nullptr || nv12->data[1] == nullptr ||
+		     nv12->linesize[0] < src->width || nv12->linesize[1] < src->width)) {
 			return false;
 		}
-		auto* dst = buffer->Get();
-		auto* c   = dst + pitch * h;
 		// PPSA02433 samples the padded columns; zero chroma would turn them green.
 		if (pitch > static_cast<uint32_t>(src->width)) {
 			const auto pad_luma = s->codecpar->color_range == AVCOL_RANGE_JPEG ? 0 : 16;
@@ -1580,20 +1644,22 @@ private:
 			std::memset(c + static_cast<size_t>(src->height / 2) * pitch, 128,
 			            static_cast<size_t>(pitch) * (h - src->height) / 2);
 		}
-		if (pitch == static_cast<uint32_t>(nv12->linesize[0]) &&
-		    pitch == static_cast<uint32_t>(src->width)) {
-			std::memcpy(dst, nv12->data[0], static_cast<size_t>(pitch) * src->height);
-		} else {
-			for (int y = 0; y < src->height; y++) {
-				std::memcpy(dst + y * pitch, nv12->data[0] + y * nv12->linesize[0], src->width);
+		if (!direct_scaled) {
+			if (pitch == static_cast<uint32_t>(nv12->linesize[0]) &&
+			    pitch == static_cast<uint32_t>(src->width)) {
+				std::memcpy(dst, nv12->data[0], static_cast<size_t>(pitch) * src->height);
+			} else {
+				for (int y = 0; y < src->height; y++) {
+					std::memcpy(dst + y * pitch, nv12->data[0] + y * nv12->linesize[0], src->width);
+				}
 			}
-		}
-		if (pitch == static_cast<uint32_t>(nv12->linesize[1]) &&
-		    pitch == static_cast<uint32_t>(src->width)) {
-			std::memcpy(c, nv12->data[1], static_cast<size_t>(pitch) * (src->height / 2));
-		} else {
-			for (int y = 0; y < src->height / 2; y++) {
-				std::memcpy(c + y * pitch, nv12->data[1] + y * nv12->linesize[1], src->width);
+			if (pitch == static_cast<uint32_t>(nv12->linesize[1]) &&
+			    pitch == static_cast<uint32_t>(src->width)) {
+				std::memcpy(c, nv12->data[1], static_cast<size_t>(pitch) * (src->height / 2));
+			} else {
+				for (int y = 0; y < src->height / 2; y++) {
+					std::memcpy(c + y * pitch, nv12->data[1] + y * nv12->linesize[1], src->width);
+				}
 			}
 		}
 		std::memset(info, 0, sizeof(*info));
@@ -1609,9 +1675,6 @@ private:
 		info->details.video.crop_bottom_offset =
 		    static_cast<uint32_t>(src->crop_bottom + (h - src->height));
 		info->details.video.pitch = pitch;
-		if (tmp) {
-			av_frame_free(&tmp);
-		}
 		return true;
 	}
 	bool PrepareAudio(AVFrame* src, std::unique_ptr<GuestBuffer>& buffer,
@@ -1688,6 +1751,7 @@ private:
 	AVCodecContext*                          video_ctx      = nullptr;
 	AVCodecContext*                          audio_ctx      = nullptr;
 	SwsContext*                              sws            = nullptr;
+	AVFrame*                                 sws_frame      = nullptr;
 	SwrContext*                              swr            = nullptr;
 	int                                      sws_src_width  = 0;
 	int                                      sws_src_height = 0;

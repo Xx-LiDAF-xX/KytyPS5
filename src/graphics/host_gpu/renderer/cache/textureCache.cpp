@@ -1510,7 +1510,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			result         = InsertImage(desc.info);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
-			                                    inserted.info.data.size)) {
+			                                    inserted.info.data.size) ||
+			    m_buffer_cache.WriteBackTick(inserted.info.data.address,
+			                                 inserted.info.data.size) != 0) {
 				inserted.MarkBufferModified();
 			}
 		}

@@ -47,20 +47,10 @@ void OcclusionQueries::Dump(uint64_t address) {
 		return;
 	}
 	// Begins dump to the results, ends 8 bytes into them.
-	// Optimistically initialize query counters so guest occlusion culling (e.g. UE4 SceneVisibility)
-	// treats pending bounding boxes as visible rather than falsely culling geometry into voids
-	// before the host GPU finishes executing the query pool.
-	const bool begin = (address & 8u) == 0;
-	if (begin) {
+	if ((address & 8u) == 0) {
 		m_open++;
-		WriteZPassCounters(reinterpret_cast<volatile uint64_t*>(address),
-		                   m_samples + m_uncounted, true);
-	} else {
-		if (m_open != 0) {
-			m_open--;
-		}
-		WriteZPassCounters(reinterpret_cast<volatile uint64_t*>(address),
-		                   m_samples + m_uncounted + 1, false);
+	} else if (m_open != 0) {
+		m_open--;
 	}
 	if (m_begun - m_read >= QUERY_COUNT - 512) {
 		Publish(true);
