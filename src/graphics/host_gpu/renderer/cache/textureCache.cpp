@@ -415,9 +415,21 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 }
 
+bool TextureCache::ShouldReadTrack(const Image& image) const {
+	if (image.depth_id || !image.registered || !CanDownload(image) || image.info.data.size == 0) {
+		return false;
+	}
+	constexpr uint64_t MaxLinearOrStorageReadTrackBytes = 16ull * 1024 * 1024;
+	constexpr uint64_t MaxTiledReadTrackBytes           = 256ull * 1024;
+	const uint64_t     limit =
+	    (!image.info.IsTiled() || image.usage.storage) ? MaxLinearOrStorageReadTrackBytes
+	                                                   : MaxTiledReadTrackBytes;
+	return image.info.data.size <= limit;
+}
+
 void TextureCache::TrackImageRead(ImageId id) {
 	auto& image = m_slot_images[id];
-	if (!image.registered || image.depth_id || !image.SafeToDownload() || !CanDownload(image)) {
+	if (!image.SafeToDownload() || !ShouldReadTrack(image)) {
 		return;
 	}
 	const auto page_begin = Common::AlignDown(image.info.data.address, TRACKER_PAGE_SIZE);
@@ -461,7 +473,7 @@ void TextureCache::UntrackImageRead(ImageId id) {
 }
 
 void TextureCache::QueueReadTrack(ImageId id, const Image& image) {
-	if (image.depth_id || !image.registered || !CanDownload(image)) {
+	if (!ShouldReadTrack(image)) {
 		return;
 	}
 	const auto page_begin = Common::AlignDown(image.info.data.address, TRACKER_PAGE_SIZE);
@@ -1620,6 +1632,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	switch (desc.type) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
+			image.usage.storage = true;
 			CommitGpuWrite(id, image);
 			TrackImageDownload(id, image);
 			if (first_write) {
@@ -2304,6 +2317,9 @@ bool TextureCache::MaterializeReadTracked(uint64_t address, uint64_t size,
 		}
 	}
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
+		if (skip_covered.Valid()) {
+			return false;
+		}
 		EXIT("unsupported image readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     address, size);
@@ -2330,13 +2346,13 @@ bool TextureCache::MaterializeReadTracked(uint64_t address, uint64_t size,
 				}
 			});
 			for (const auto id: candidates) {
-				auto& image = m_slot_images[id];
-				if (!image.depth_id && image.SafeToDownload() && CanDownload(image)) {
-					const auto range = image.info.data;
-					auto       download =
-					    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-					        .MapDownload(range.size,
-					                     std::max<uint64_t>(image.info.bytes_per_block, 4));
+				auto& image         = m_slot_images[id];
+				auto& download_ring = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
+				if (!image.depth_id && image.SafeToDownload() && CanDownload(image) &&
+				    image.info.data.size <= download_ring.Size() / 2) {
+					const auto range    = image.info.data;
+					auto       download = download_ring.MapDownload(
+					    range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
 					if (LibKernel::Memory::TryReadBacking(range.address, download.mapped,
 					                                      range.size)) {
 						download.buffer->Flush(download.offset, range.size);

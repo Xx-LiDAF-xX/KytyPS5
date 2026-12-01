@@ -381,6 +381,40 @@ void TestActiveVertexBufferHashAndMdiMatchesScalars() {
 	CHECK(!batcher.MatchesScalars(pipe, ib, 0, VK_INDEX_TYPE_UINT16, 4, 7, false, 16));
 	CHECK(!batcher.MatchesScalars(pipe, ib, 0, VK_INDEX_TYPE_UINT16, 4, 7, true, 1));
 }
+
+void TestInvalidateBindingsAndLayoutDisturbance() {
+	BoundGraphicsState            state {};
+	const auto                    layout1 = reinterpret_cast<VkPipelineLayout>(0xd001);
+	const auto                    layout2 = reinterpret_cast<VkPipelineLayout>(0xd002);
+	const MdiHash128              hash1 {0x1111222233334444ULL, 0xaaaa1111bbbb2222ULL};
+	const MdiHash128              hash2 {0x5555666677778888ULL, 0xcccc3333dddd4444ULL};
+	const std::array<uint32_t, 4> push {10u, 20u, 30u, 40u};
+
+	CHECK(state.ShouldBindDescriptorSet0(layout1, hash1, 0x11u));
+	state.MarkDescriptorSet1Bound();
+	CHECK(state.has_image_heap_set1);
+	CHECK(state.ShouldPushConstants(layout1, 0x11u, push));
+
+	CHECK(state.ShouldBindDescriptorSet0(layout1, hash2, 0x11u));
+	CHECK(state.has_image_heap_set1);
+
+	CHECK(state.ShouldBindDescriptorSet0(layout2, hash2, 0x11u));
+	CHECK(!state.has_image_heap_set1);
+
+	state.MarkDescriptorSet1Bound();
+	CHECK(state.ShouldPushConstants(layout2, 0x31u, push));
+	CHECK(!state.has_set0);
+	CHECK(!state.has_image_heap_set1);
+
+	CHECK(state.ShouldBindDescriptorSet0(layout2, hash2, 0x31u));
+	state.MarkDescriptorSet1Bound();
+	CHECK(!state.ShouldPushConstants(layout2, 0x31u, push));
+	state.InvalidateBindings();
+	CHECK(!state.has_set0);
+	CHECK(!state.has_image_heap_set1);
+	CHECK(state.ShouldBindDescriptorSet0(layout2, hash2, 0x31u));
+	CHECK(state.ShouldPushConstants(layout2, 0x31u, push));
+}
 } // namespace
 
 int main() {
@@ -393,6 +427,7 @@ int main() {
 	TestReleaseMemInterruptFlushPolicy();
 	TestDescriptorSet0AndPushConstantDeduplication();
 	TestActiveVertexBufferHashAndMdiMatchesScalars();
+	TestInvalidateBindingsAndLayoutDisturbance();
 	std::printf("MdiBatcher tests passed\n");
 	return 0;
 }

@@ -1661,7 +1661,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&      gfx_state            = buffer.GraphicsState();
 	auto&      mdi_batcher          = buffer.GetMdiBatcher();
 	if (mdi_eligible_shape && !dynamic_state_dirty && buffer.IsRenderingWith(rendering) &&
-	    (!pipeline.uses_image_heap || !m_context.GetImageHeap().NeedsCommit()) &&
+	    (!pipeline.uses_image_heap ||
+	     (gfx_state.has_image_heap_set1 && !m_context.GetImageHeap().NeedsCommit())) &&
 	    mdi_batcher.MatchesScalars(
 	        static_cast<VkPipeline>(pipeline.pipeline),
 	        draw.indexed ? static_cast<VkBuffer>(index_binding.buffer) : nullptr,

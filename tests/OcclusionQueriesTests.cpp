@@ -56,9 +56,36 @@ void TestCounters() {
 		               : (results[db * 2 + 1] & ~OCCLUSION_QUERY_READY) == 0));
 	}
 }
+
+struct FakeDump {
+	uint64_t address = 0;
+	uint64_t tick    = 0;
+};
+
+void TestOverlappingPublishablePrefix() {
+	const std::array<FakeDump, 4> dumps {{
+	    {.address = 0x1000u, .tick = 1},
+	    {.address = 0x2000u, .tick = 1},
+	    {.address = 0x1008u, .tick = 1},
+	    {.address = 0x2008u, .tick = 2},
+	}};
+
+	// While Q1's End (tick 2) is in flight, retiring End Q0 would also retire Begin Q1.
+	CHECK(CountPublishableOcclusionDumps(dumps, [](uint64_t tick) { return tick <= 1; }) == 0);
+	CHECK(CountPublishableOcclusionDumps(dumps, [](uint64_t tick) { return tick <= 2; }) == 4);
+
+	const std::array<FakeDump, 3> trailing_begin {{
+	    {.address = 0x3000u, .tick = 3},
+	    {.address = 0x3008u, .tick = 3},
+	    {.address = 0x4000u, .tick = 3},
+	}};
+	CHECK(CountPublishableOcclusionDumps(
+	          trailing_begin, [](uint64_t tick) { return tick <= 3; }) == 2);
+}
 } // namespace
 
 int main() {
 	TestCounters();
+	TestOverlappingPublishablePrefix();
 	std::puts("Occlusion query tests passed");
 }

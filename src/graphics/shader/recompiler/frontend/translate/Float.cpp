@@ -32,7 +32,10 @@ void Translator::PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode
 			const auto payload  = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x01ffu)));
 			const auto snan     = ir.LogicalAnd(ir.IEqual(exponent, IR::U32(IR::Value(0x7c00u))),
 			                                    ir.INotEqual(payload, IR::U32(IR::Value(0u))));
-			return std::pair {snan, ir.BitwiseOr(bits, IR::U32(IR::Value(0x0200u)))};
+			const auto snan_out = inst.dst.clamp
+			                          ? IR::U32(IR::Value(0u))
+			                          : ir.BitwiseOr(bits, IR::U32(IR::Value(0x0200u)));
+			return std::pair {snan, snan_out};
 		};
 		const auto override_lane = [&](bool high) {
 			const auto [lhs_snan, lhs_quiet] = quiet_snan_lane(inst.src0, high);

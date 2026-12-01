@@ -96,7 +96,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 }
 
 void CommandBuffer::EndRendering() const {
-	m_bound_graphics_state.InvalidatePushConstants();
+	m_bound_graphics_state.InvalidateBindings();
 	if (!m_rendering) {
 		return;
 	}

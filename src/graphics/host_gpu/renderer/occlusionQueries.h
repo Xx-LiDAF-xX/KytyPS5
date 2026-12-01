@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -37,6 +38,29 @@ inline void WriteZPassCounters(volatile uint64_t* results, uint64_t samples, boo
 	std::atomic_thread_fence(std::memory_order_release);
 	results[(OCCLUSION_QUERY_DBS - 1) * 2] =
 	    OCCLUSION_QUERY_READY | (OCCLUSION_QUERY_DBS == 1 ? samples : 0);
+}
+
+// Counts how many leading completed dumps can be safely retired without retiring an unclosed
+// Begin dump whose End has not yet finished on the GPU.
+template <typename DumpRange, typename IsFreeFn>
+[[nodiscard]] inline size_t CountPublishableOcclusionDumps(const DumpRange& dumps,
+                                                           IsFreeFn&&       is_free) {
+	size_t   ready_count = 0;
+	uint64_t open_depth  = 0;
+	for (size_t i = 0; i < dumps.size(); ++i) {
+		if (!is_free(dumps[i].tick)) {
+			break;
+		}
+		if ((dumps[i].address & 8u) == 0) {
+			++open_depth;
+		} else if (open_depth != 0) {
+			--open_depth;
+		}
+		if (open_depth == 0) {
+			ready_count = i + 1;
+		}
+	}
+	return ready_count;
 }
 
 // The guest's z-pass counters from host occlusion queries: a draw counts its samples while a guest

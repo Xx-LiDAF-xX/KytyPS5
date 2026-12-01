@@ -4993,10 +4993,12 @@ public:
             "a write over GPU data in the buffer cache was queued, or one "
             "only partly over it was not");
         TextureCacheTestAccess::DeleteImage(texture_cache, half_buffered);
-        (void)shader_write(large_address, {2048, 2304, 1});
+        const auto large_storage_image =
+            shader_write(large_address, {2048, 2304, 1});
         Require("GpuCommandLane", "storage readback past the download ring",
                 release(1u << 9u, large_address, written),
                 "an image larger than the download ring was not read back");
+        TextureCacheTestAccess::DeleteImage(texture_cache, large_storage_image);
         // Without storage readback, a GL2 writeback arms on-demand CPU read
         // tracking without proactively copying or blocking guest writes, while
         // an actual guest CPU read downloads the image on demand.
@@ -5032,6 +5034,23 @@ public:
         Require("GpuCommandLane", "on-demand tiled image readback",
                 release(1u << 9u, tiled_on_demand_address, written),
                 "a tiled GPU-written image was not materialized on CPU read");
+
+        auto large_tiled_rt = MakeLinearDesc(
+            large_address, 0, vk::Format::eR8G8B8A8Unorm,
+            Prospero::BufferFormat::k8_8_8_8UNorm,
+            Prospero::ImageType::kColor2D, {512, 512, 1}, 1, 4, 1);
+        large_tiled_rt.type = TextureCache::BindingType::RenderTarget;
+        large_tiled_rt.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        large_tiled_rt.info.pitch = 0;
+        large_tiled_rt.info.UpdateSize();
+        large_tiled_rt.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+        const auto large_rt_id = texture_cache.FindImage(large_tiled_rt);
+        (void)texture_cache.FindRenderTarget(large_rt_id, large_tiled_rt);
+        (void)texture_cache.WriteBackImages();
+        Require("GpuCommandLane", "large tiled render target skips read-tracking",
+                !texture_cache.GetImage(large_rt_id).IsReadTracked(),
+                "a >256 KiB non-storage tiled render target armed PAGE_NOACCESS read-tracking");
+        TextureCacheTestAccess::DeleteImage(texture_cache, large_rt_id);
 
         // A full-image CPU invalidation drops the read-watcher without
         // downloading, whereas a partial CPU write or a CPU write beside a
@@ -31972,6 +31991,37 @@ TestCase PackedMinMaxF16NanAndSignedZeroEdges() {
            O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
 }
 
+TestCase PackedMinMaxF16ClampFlushesSignalingNan() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 0, 0x40007d01u);
+  AppendVMovLiteral(&code, 1, 0x7d014000u);
+  AppendVMovLiteral(&code, 2, 0x40007e01u);
+  AppendVMovLiteral(&code, 3, 0x7e01bc00u);
+
+  const auto append_clamped = [&](u32 opcode, u32 dst, u32 src0, u32 src1) {
+    code.push_back(EncodeVop3pWord0(opcode, dst, 0x3u, 0u, 0u, true));
+    code.push_back(EncodeVop3pWord1(Vgpr(src0), Vgpr(src1), 0u, 0x3u));
+  };
+  append_clamped(0x11u, 10u, 0u, 1u);
+  append_clamped(0x12u, 11u, 0u, 1u);
+  append_clamped(0x11u, 12u, 2u, 3u);
+  append_clamped(0x12u, 13u, 2u, 3u);
+
+  for (u32 i = 0; i < 4; i++) {
+    AppendStoreVgpr(&code, 10 + i, i);
+  }
+  AppendEnd(&code);
+
+  return {"PackedMinMaxF16ClampFlushesSignalingNan",
+          code,
+          {},
+          {0x00000000u, 0x00000000u, 0x3c000000u, 0x3c000000u},
+          {O::V_MOV_B32, O::V_PK_MIN_F16, O::V_PK_MAX_F16,
+           O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
 TestCase VectorMinMaxF16Ops() {
   using O = ShaderOpcode;
 
@@ -50978,6 +51028,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(CvtPkrtzF16F32RuntimeEdges);
   AddCase(CvtPkrtzF16F32SdwaAndOutputModifiers);
   AddCase(PackedMinMaxF16NanAndSignedZeroEdges);
+  AddCase(PackedMinMaxF16ClampFlushesSignalingNan);
   AddCase(VectorMinMaxF16Ops);
   AddCase(VectorCvtF16U16ByteSource);
   AddCase(VectorCvtF16I16ByteSource);

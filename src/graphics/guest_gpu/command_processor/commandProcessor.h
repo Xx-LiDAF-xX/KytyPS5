@@ -121,6 +121,7 @@ public:
 
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 	[[nodiscard]] bool NeedsFlush() const noexcept { return m_needs_flush; }
+	[[nodiscard]] bool HasPendingInterrupts() const noexcept { return m_interrupts_in_batch > 0; }
 	[[nodiscard]] bool HasWork() const noexcept {
 		return m_batch_dirty || m_draws_in_batch > 0 || m_interrupts_in_batch > 0 || m_needs_flush;
 	}

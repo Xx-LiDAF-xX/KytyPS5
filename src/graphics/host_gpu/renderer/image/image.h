@@ -42,6 +42,7 @@ struct CachedImageViewIndex {
 struct ImageUsage {
 	bool render_target = false;
 	bool video_out     = false;
+	bool storage       = false;
 };
 
 struct ImageBinding {

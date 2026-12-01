@@ -139,7 +139,8 @@ struct FragmentLibraryKey {
 	uint32_t samples                  = 1;
 	bool     sample_shading_enable    = false;
 	bool     alpha_to_coverage_enable = false;
-	uint8_t  pad[2]                   = {};
+	bool     use_depth                = false;
+	uint8_t  pad                      = 0;
 
 	bool operator==(const FragmentLibraryKey& other) const {
 		return std::memcmp(this, &other, sizeof(*this)) == 0;
@@ -210,6 +211,7 @@ struct PipelineLibraryCache {
 	std::unordered_map<FragmentOutputLibraryKey, vk::Pipeline, FragmentOutputLibraryKeyHash>& fragment_output;
 	vk::ShaderModule& null_fragment_module;
 	std::unordered_map<uint64_t, std::pair<vk::ShaderModule, vk::ShaderModule>>& rect_shaders;
+	std::mutex& library_link_mutex;
 };
 
 // A compiled stage with what pipeline creation needs from it besides the key.
@@ -402,6 +404,7 @@ private:
 			.fragment_output = m_fragment_output_libraries,
 			.null_fragment_module = m_null_fragment_module,
 			.rect_shaders = m_rect_shaders,
+			.library_link_mutex = m_library_link_mutex,
 		};
 	}
 	Pipeline*                                                                  m_last_graphics_pipeline = nullptr;
@@ -414,6 +417,7 @@ private:
 
 	// Graphics pipeline library relinking.
 	CommandScheduler*            m_scheduler = nullptr;
+	std::mutex                   m_library_link_mutex;
 	std::mutex                   m_link_mutex;
 	std::condition_variable_any  m_link_ready;
 	std::deque<LinkJob>          m_link_jobs;

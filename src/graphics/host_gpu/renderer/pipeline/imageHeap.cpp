@@ -593,6 +593,7 @@ bool ImageHeap::NeedsCommit() const noexcept {
 		if (view->dirty_begin != view->dirty_end) return true;
 	}
 	if (!m_released.empty()) return true;
+	if (!m_changes.empty()) return true;
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		if (!Image::heap_changes.empty()) return true;

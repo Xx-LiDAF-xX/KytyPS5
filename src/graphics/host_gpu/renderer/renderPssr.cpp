@@ -292,6 +292,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
 	                             0, writes.size(), writes.data());
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
+	buffer.GraphicsState().InvalidateBindings();
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
 	                      0, sizeof(parameters), &parameters);
 	command.dispatch((parameters.output_size[0] + 7) / 8,

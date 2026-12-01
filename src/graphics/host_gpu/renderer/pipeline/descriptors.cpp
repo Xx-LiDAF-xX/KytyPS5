@@ -1200,6 +1200,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings,
                                     GraphicsCommitExtra*               gfx_extra) {
 	KYTY_PROFILER_FUNCTION();
+	if (pipeline_bind_point != vk::PipelineBindPoint::eGraphics) {
+		buffer.GraphicsState().InvalidateBindings();
+	}
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data {};
 	uint32_t                       max_push_dword = 0;
@@ -1240,11 +1243,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);
-		if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
-		    buffer.GraphicsState().set0_layout !=
-		        static_cast<VkPipelineLayout>(pipeline.pipeline_layout)) {
-			buffer.GraphicsState().InvalidateDescriptorSet0();
+		if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics) {
+			if (buffer.GraphicsState().set0_layout !=
+			    static_cast<VkPipelineLayout>(pipeline.pipeline_layout)) {
+				buffer.GraphicsState().InvalidateDescriptorSet0();
+			}
+			buffer.GraphicsState().MarkDescriptorSet1Bound();
 		}
+	} else if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics) {
+		buffer.GraphicsState().InvalidateDescriptorSet1();
 	}
 	auto vk_buffer = buffer.Handle();
 	m_descriptor_images.resize(image_descriptor_count);
@@ -1387,15 +1394,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 	if (max_push_dword != 0) {
 		if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics) {
-			const std::span<const uint32_t> push_span {push_data.dwords.data(), max_push_dword};
+			const std::span<const uint32_t> push_span {push_data.dwords};
 			if (buffer.GraphicsState().ShouldPushConstants(
 			        static_cast<VkPipelineLayout>(pipeline.pipeline_layout),
 			        static_cast<uint32_t>(pipeline.push_stages), push_span)) {
 				vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-				                        max_push_dword * sizeof(uint32_t), push_data.dwords.data());
+				                        sizeof(push_data), push_data.dwords.data());
 			}
 		} else {
-			buffer.GraphicsState().InvalidatePushConstants();
+			buffer.GraphicsState().InvalidateBindings();
 			vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 			                        sizeof(push_data), push_data.dwords.data());
 		}
@@ -1432,7 +1439,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			const auto xxh = XXH3_128bits(m_descriptor_hash_words.data(),
 			                              m_descriptor_hash_words.size() * sizeof(uint64_t));
 			should_bind_set0 = buffer.GraphicsState().ShouldBindDescriptorSet0(
-			    static_cast<VkPipelineLayout>(pipeline.pipeline_layout), {xxh.low64, xxh.high64});
+			    static_cast<VkPipelineLayout>(pipeline.pipeline_layout), {xxh.low64, xxh.high64},
+			    static_cast<uint32_t>(pipeline.push_stages));
 		}
 		if (should_bind_set0) {
 			if (pipeline.uses_push_descriptors) {

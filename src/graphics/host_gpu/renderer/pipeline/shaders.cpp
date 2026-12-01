@@ -579,16 +579,16 @@ uint64_t PreparePipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline
                                const std::array<const ShaderModule*, 4>& stages,
                                vk::ShaderModule task_module) {
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
-	pipeline.push_stages = vk::ShaderStageFlagBits::eFragment;
-	if (task_module) {
-		pipeline.push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
+	pipeline.push_stages = vk::ShaderStageFlagBits::eAllGraphics;
+	if (graphics.mesh_shader_enabled || task_module != nullptr) {
+		pipeline.push_stages |=
+		    vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT;
 	}
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
 			const auto native_stage = NativeShaderStage(stage->info.stage);
 			AddLayoutBindings(descriptor_bindings, stage->info, native_stage);
 			pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
-			pipeline.push_stages |= native_stage;
 		}
 	}
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
@@ -721,7 +721,7 @@ void BuildLibraryCreateInfos(GraphicsPipelineState& state, vk::PipelineLayout la
 		fragment_info.stageCount         = 1;
 		fragment_info.pStages            = &state.fragment_stage;
 		fragment_info.pMultisampleState  = &state.multisampling;
-		fragment_info.pDepthStencilState = &state.depth_stencil;
+		fragment_info.pDepthStencilState = state.use_depth ? &state.depth_stencil : nullptr;
 		fragment_info.pDynamicState      = &state.dynamic_state;
 		fragment_info.layout             = layout;
 		set.Add(fragment_info, next++, vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader);
@@ -809,6 +809,7 @@ bool CreatePipelineFromLibraries(GraphicContext& graphics, PipelineCache::Pipeli
 		fs_key.samples                  = key.static_params.samples;
 		fs_key.sample_shading_enable    = key.static_params.sample_shading_enable;
 		fs_key.alpha_to_coverage_enable = key.static_params.alpha_to_coverage_enable;
+		fs_key.use_depth                = state.use_depth;
 
 		fo_key.rendering                = key.rendering;
 		fo_key.samples                  = key.static_params.samples;
@@ -857,6 +858,11 @@ bool CreatePipelineFromLibraries(GraphicContext& graphics, PipelineCache::Pipeli
 		}
 	}
 
+	std::unique_lock<std::mutex> link_lock;
+	if (library_cache != nullptr) {
+		link_lock = std::unique_lock<std::mutex>(library_cache->library_link_mutex);
+	}
+
 	if (missing_count > 0) {
 		if (graphics.device.createGraphicsPipelines(driver_cache, missing_count, missing_infos.data(),
 		                                            nullptr, created_handles.data()) != vk::Result::eSuccess) {
@@ -888,6 +894,9 @@ bool CreatePipelineFromLibraries(GraphicContext& graphics, PipelineCache::Pipeli
 	const bool fast_linking = graphics.graphics_pipeline_library_fast_linking;
 	const auto linked       = LinkPipeline(graphics, pipeline.pipeline_layout, set, !fast_linking,
 	                                       driver_cache);
+	if (link_lock.owns_lock()) {
+		link_lock.unlock();
+	}
 	if (linked == nullptr) {
 		if (library_cache == nullptr) {
 			for (const auto handle: set.handles) {

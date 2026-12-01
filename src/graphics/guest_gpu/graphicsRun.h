@@ -80,6 +80,7 @@ private:
 	std::deque<Common::UniqueFunction<void>>       m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
+	uint32_t                                       m_last_active_queue = UINT32_MAX;
 	std::atomic_uint32_t                           m_submission_count {0};
 	std::atomic_uint32_t                           m_idle_waiters {0};
 	bool                                           m_processing        = false;

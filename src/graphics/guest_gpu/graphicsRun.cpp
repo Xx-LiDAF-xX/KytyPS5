@@ -470,6 +470,7 @@ void GuestGpu::FlushPending() {
 			cp->BufferFlush();
 		}
 	}
+	m_last_active_queue = UINT32_MAX;
 }
 
 void GuestGpu::ThreadRun(void* data) {
@@ -535,9 +536,23 @@ void GuestGpu::ThreadRun(void* data) {
 				if (gpu->m_gfx_cp != nullptr && !gpu->m_renderer.GetOcclusionQueries().Empty()) {
 					gpu->m_processing = true;
 					gpu->m_queue_mutex.Unlock();
-					gpu->m_renderer.GetOcclusionQueries().Publish(true);
+					gpu->m_renderer.GetOcclusionQueries().Publish(false);
 					gpu->m_queue_mutex.Lock();
-					continue;
+					if (!gpu->m_renderer.GetOcclusionQueries().Empty() &&
+					    !gpu->m_renderer.GetOcclusionQueries().IsOpen() &&
+					    gpu->m_commands.empty() &&
+					    gpu->m_submission_count.load(std::memory_order_acquire) == 0 &&
+					    !gpu->m_stopping.load(std::memory_order_acquire)) {
+						gpu->m_processing = false;
+						gpu->m_idle.SignalAll();
+						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 1000);
+						continue;
+					}
+					if (!gpu->m_commands.empty() ||
+					    gpu->m_submission_count.load(std::memory_order_acquire) != 0 ||
+					    gpu->m_stopping.load(std::memory_order_acquire)) {
+						continue;
+					}
 				}
 				gpu->m_processing = false;
 				gpu->m_idle.SignalAll();
@@ -639,7 +654,12 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 			}
 
-			needs_flush = !complete || gpu->GetProcessor(submission.queue_id).NeedsFlush();
+			auto&       cp_ref     = gpu->GetProcessor(submission.queue_id);
+			const auto& same_queue = gpu->m_queues[submission.queue_id];
+			const bool  queue_draining_with_interrupt =
+			    cp_ref.HasPendingInterrupts() &&
+			    (same_queue.empty() || same_queue.front().blocked);
+			needs_flush = !complete || cp_ref.NeedsFlush() || queue_draining_with_interrupt;
 		}
 
 		if (submission.type == SubmissionType::Commands && needs_flush) {
@@ -659,6 +679,11 @@ void GuestGpu::ThreadRun(void* data) {
 }
 
 bool GuestGpu::Process(Submission& submission) {
+	if (m_last_active_queue != UINT32_MAX && m_last_active_queue != submission.queue_id) {
+		FlushPending();
+	}
+	m_last_active_queue = submission.queue_id;
+
 	auto& cp = GetProcessor(submission.queue_id);
 
 	cp.BufferInit();
@@ -1219,6 +1244,9 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				     event_index, event_address);
 			}
 			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
+				if (!CurrentBuffer().IsInvalid()) {
+					m_renderer.GetRenderExecutor().FlushMdi(CurrentBuffer());
+				}
 				queries.Dump(event_address);
 				break;
 			}

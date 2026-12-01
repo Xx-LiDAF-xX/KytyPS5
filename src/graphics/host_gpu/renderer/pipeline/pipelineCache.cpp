@@ -89,7 +89,7 @@ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties)
 		uuid[i * 2 + 1] = hex[properties.pipelineCacheUUID[i] & 0xfu];
 	}
 	// Driver cache entries already distinguish shader code and pipeline state across builds.
-	return fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:{}\n",
+	return fmt::format("KytyPC3:{:08x}:{:08x}:{:08x}:{}\n",
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
 }
 
@@ -427,12 +427,10 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	// Without a scheduler there is nothing to retire a replaced pipeline against, so the whole
 	// library path stays off and pipelines are created in one piece.
 	if (GraphicsPipelineLibraryEnabled()) {
-		const auto thread_count =
-		    std::clamp(std::thread::hardware_concurrency() / 4, 2u, 4u);
-		m_link_threads.reserve(thread_count);
-		for (uint32_t i = 0; i < thread_count; ++i) {
-			m_link_threads.emplace_back([this](std::stop_token) { RunPipelineLinkThread(); });
-		}
+		// Serialize LTO linking onto one background worker alongside m_library_link_mutex so
+		// shared VkPipeline library handles are never concurrently read across threads.
+		m_link_threads.reserve(1);
+		m_link_threads.emplace_back([this](std::stop_token) { RunPipelineLinkThread(); });
 	}
 }
 
@@ -539,15 +537,23 @@ void PipelineCache::PollPipelineLinks() {
 		}
 		for (const auto& result: results) {
 			const auto iter = m_graphics_pipelines.find(result.key);
+			if (result.pipeline == nullptr) {
+				if (iter != m_graphics_pipelines.end() && iter->second.pipeline == result.previous) {
+					iter->second.lto_pending = false;
+					iter->second.lto_done    = true;
+				}
+				continue;
+			}
 			// Only publish onto the exact pipeline the job was queued for; anything else means
 			// the result has no owner left.
 			if (iter == m_graphics_pipelines.end() || iter->second.pipeline != result.previous) {
 				m_graphics.device.destroyPipeline(result.pipeline, nullptr);
 				continue;
 			}
-			auto& pipeline    = iter->second;
-			pipeline.pipeline = result.pipeline;
-			pipeline.lto_done = true;
+			auto& pipeline       = iter->second;
+			pipeline.pipeline    = result.pipeline;
+			pipeline.lto_pending = false;
+			pipeline.lto_done    = true;
 			// The previous handle may still be referenced by the recording that is in progress,
 			// so it is destroyed only once the tick that recording will carry has completed.
 			RetirePipeline(result.previous, m_scheduler->CurrentTick());
@@ -600,10 +606,14 @@ void PipelineCache::RunPipelineLinkThread() {
 		LinkResult result;
 		result.key      = job.key;
 		result.previous = job.previous;
-		// The driver cache is externally synchronized, so the worker links without it.
-		result.pipeline = LinkPipelineLibraries(
-		    m_graphics, job.layout, {job.libraries.data(), job.library_count}, true,
-		    VK_NULL_HANDLE);
+		// The driver cache is externally synchronized, so the worker links without it, while
+		// m_library_link_mutex serializes shared library handle access against library creation.
+		{
+			const std::lock_guard lock(m_library_link_mutex);
+			result.pipeline = LinkPipelineLibraries(
+			    m_graphics, job.layout, {job.libraries.data(), job.library_count}, true,
+			    VK_NULL_HANDLE);
+		}
 
 		{
 			const std::lock_guard lock(m_link_mutex);

@@ -65,22 +65,27 @@ void OcclusionQueries::PublishDumps(bool wait) {
 
 	size_t ready_count = 0;
 	if (wait) {
-		ready_count = m_dumps.size();
-		if (m_dumps.back().queries != m_read) {
-			m_scheduler.Wait(m_dumps.back().tick);
-		}
-	} else {
-		for (size_t i = 0; i < m_dumps.size(); ++i) {
-			if (m_scheduler.IsFree(m_dumps[i].tick)) {
-				ready_count = i + 1;
-			} else {
-				break;
+		if (m_dumps.back().tick == m_scheduler.CurrentTick() && !m_scheduler.Active()) {
+			const uint64_t submitted =
+			    m_scheduler.CurrentTick() > 0 ? m_scheduler.CurrentTick() - 1 : 0;
+			while (ready_count < m_dumps.size() && m_dumps[ready_count].tick <= submitted) {
+				++ready_count;
+			}
+			if (ready_count == 0) {
+				return;
+			}
+			if (m_dumps[ready_count - 1].queries != m_read) {
+				m_scheduler.Wait(m_dumps[ready_count - 1].tick);
+			}
+		} else {
+			ready_count = m_dumps.size();
+			if (m_dumps.back().queries != m_read) {
+				m_scheduler.Wait(m_dumps.back().tick);
 			}
 		}
-		// Do not retire an unclosed Begin dump that would wipe end to 0 while its End is pending.
-		while (ready_count > 0 && (m_dumps[ready_count - 1].address & 8u) == 0) {
-			--ready_count;
-		}
+	} else {
+		ready_count = CountPublishableOcclusionDumps(
+		    m_dumps, [this](uint64_t tick) { return m_scheduler.IsFree(tick); });
 		if (ready_count == 0) {
 			return;
 		}

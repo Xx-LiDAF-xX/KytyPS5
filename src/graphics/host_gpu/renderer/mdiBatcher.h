@@ -80,9 +80,11 @@ struct BoundGraphicsState {
 	std::array<vk::DeviceSize, MaxVertexBuffers>     vertex_offsets {};
 	std::array<vk::DeviceSize, MaxVertexBuffers>     vertex_sizes {};
 
-	VkPipelineLayout                                 set0_layout = nullptr;
+	VkPipelineLayout                                 set0_layout         = nullptr;
 	MdiHash128                                       set0_hash {};
-	bool                                             has_set0 = false;
+	uint32_t                                         set0_push_stages    = 0;
+	bool                                             has_set0            = false;
+	bool                                             has_image_heap_set1 = false;
 
 	VkPipelineLayout                                 push_layout      = nullptr;
 	uint32_t                                         push_stages      = 0;
@@ -92,9 +94,20 @@ struct BoundGraphicsState {
 	void Reset() noexcept { *this = BoundGraphicsState {}; }
 
 	void InvalidateDescriptorSet0() noexcept {
-		set0_layout = nullptr;
-		set0_hash   = {};
-		has_set0    = false;
+		set0_layout      = nullptr;
+		set0_hash        = {};
+		set0_push_stages = 0;
+		has_set0         = false;
+	}
+
+	void InvalidateDescriptorSet1() noexcept { has_image_heap_set1 = false; }
+
+	void MarkDescriptorSet1Bound() noexcept { has_image_heap_set1 = true; }
+
+	void InvalidateBindings() noexcept {
+		InvalidatePushConstants();
+		InvalidateDescriptorSet0();
+		InvalidateDescriptorSet1();
 	}
 
 	void InvalidatePushConstants() noexcept {
@@ -167,13 +180,19 @@ struct BoundGraphicsState {
 	}
 
 	[[nodiscard]] bool ShouldBindDescriptorSet0(VkPipelineLayout  layout,
-	                                            const MdiHash128& hash) noexcept {
-		if (has_set0 && set0_layout == layout && set0_hash == hash) {
+	                                            const MdiHash128& hash,
+	                                            uint32_t          stages = 0) noexcept {
+		if (has_set0 && set0_layout == layout && set0_hash == hash &&
+		    set0_push_stages == stages) {
 			return false;
 		}
-		set0_layout = layout;
-		set0_hash   = hash;
-		has_set0    = true;
+		if (has_set0 && set0_layout != layout) {
+			has_image_heap_set1 = false;
+		}
+		set0_layout      = layout;
+		set0_hash        = hash;
+		set0_push_stages = stages;
+		has_set0         = true;
 		return true;
 	}
 
@@ -182,6 +201,13 @@ struct BoundGraphicsState {
 	                                       std::span<const uint32_t> dwords) noexcept {
 		if (dwords.empty()) {
 			return false;
+		}
+		if (has_set0 && set0_push_stages != 0 && set0_push_stages != stages) {
+			InvalidateDescriptorSet0();
+			InvalidateDescriptorSet1();
+		}
+		if (push_stages != 0 && push_stages != stages) {
+			InvalidateDescriptorSet1();
 		}
 		if (dwords.size() > MaxPushConstantDwords) {
 			InvalidatePushConstants();

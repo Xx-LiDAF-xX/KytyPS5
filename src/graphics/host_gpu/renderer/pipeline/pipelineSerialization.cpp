@@ -64,7 +64,7 @@ uint64_t BuildStamp() {
 
 // What every record depends on besides its own fields; empty when the build is unknown.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
-	constexpr uint32_t kStoreFormatVersion = 2;
+	constexpr uint32_t kStoreFormatVersion = 3;
 	const auto         stamp               = BuildStamp();
 	if (stamp == 0) {
 		return {};
