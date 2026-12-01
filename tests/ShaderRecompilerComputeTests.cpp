@@ -10017,15 +10017,88 @@ public:
         texture_cache.InvalidateMemoryFromGPU(write_address, sizeof(uint32_t));
         (void)texture_cache.FindTexture(buffer_alias_image, buffer_alias_desc);
         const bool exact_base = write_offset == 0;
-        const uint32_t read_texels = exact_base ? 1 : 3;
+        const std::array<u32, 4> expected_alias =
+            exact_base
+                ? std::array{buffer_alias_write_value, buffer_alias_image_value,
+                             buffer_alias_image_value, buffer_alias_image_value}
+                : std::array{buffer_alias_image_value, buffer_alias_image_value,
+                             buffer_alias_image_value, buffer_alias_write_value};
         Require(name, exact_base ? "exact-base buffer write refresh"
                                  : "overlapping buffer preserves untouched texels",
                 ReadCachedTexel(name, context, buffer_alias_image, {},
-                                {read_texels, 1, 1}) ==
-                    std::vector<u32>(read_texels, exact_base ? buffer_alias_write_value
-                                                           : buffer_alias_image_value),
+                                {4, 1, 1}) ==
+                    std::vector<u32>(expected_alias.begin(), expected_alias.end()),
                 exact_base ? "exact-base buffer write did not refresh the native image"
                            : "overlapping buffer write replaced untouched GPU image texels");
+      }
+      {
+        const auto alias_range = buffer_alias_desc.info.data;
+        vk::ClearValue painted{};
+        painted.color.uint32 = std::array{buffer_alias_image_value, 0u, 0u, 0u};
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), buffer_alias_image,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
+        resources.GetBufferCache().FillBuffer(alias_range.address + sizeof(u32),
+                                              sizeof(u32), buffer_alias_write_value, false);
+        (void)texture_cache.FindTexture(buffer_alias_image, buffer_alias_desc);
+        Require(name, "partial FillBuffer over GPU image preserves untouched texels",
+                ReadCachedTexel(name, context, buffer_alias_image, {}, {4, 1, 1}) ==
+                    std::vector<u32>{buffer_alias_image_value, buffer_alias_write_value,
+                                     buffer_alias_image_value, buffer_alias_image_value},
+                "partial FillBuffer over a GPU-modified image lost untouched texels or buffer bytes");
+        resources.GetBufferCache().ReadMemory(alias_range.address, alias_range.size);
+        std::array<u32, 4> alias_backing{};
+        Require(name, "partial FillBuffer over GPU image guest readback",
+                Libs::LibKernel::Memory::TryReadBacking(
+                    alias_range.address, alias_backing.data(), sizeof(alias_backing)) &&
+                    alias_backing == std::array{buffer_alias_image_value, buffer_alias_write_value,
+                                                buffer_alias_image_value, buffer_alias_image_value},
+                "readback after partial FillBuffer over a GPU image lost texels or buffer bytes");
+      }
+      {
+        constexpr uint64_t padded_offset = 0x1a08000;
+        constexpr uint32_t pad0 = 0xdeadbeefu;
+        constexpr uint32_t pad1 = 0xcafebabeu;
+        constexpr uint32_t half_bits = 0x3f000000u;
+        const std::array<u32, 8> initial_padded{0u, 0u, 0u, pad0, 0u, 0u, 0u, pad1};
+        std::memcpy(memory + padded_offset, initial_padded.data(), sizeof(initial_padded));
+        auto padded_desc = MakeLinearDesc(
+            base + padded_offset, sizeof(initial_padded), vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {3, 2, 1}, 1, 4, 1);
+        padded_desc.type = BindingType::DepthTarget;
+        padded_desc.info.pitch = 4;
+        padded_desc.info.UpdateSize();
+        padded_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        padded_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto padded_image = texture_cache.FindImage(padded_desc);
+        (void)texture_cache.FindDepthTarget(padded_image, padded_desc);
+        vk::ClearValue depth_clear{};
+        depth_clear.depthStencil = {0.5f, 0u};
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), padded_image,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, depth_clear);
+        const auto padded_write = padded_desc.info.data.address + sizeof(u32);
+        auto padded_writable = resources.GetBufferCache().ObtainBuffer(
+            padded_write, sizeof(u32), true, false);
+        Require(name, "padded depth alias buffer allocation",
+                padded_writable.first != nullptr,
+                "failed to allocate the padded depth alias write buffer");
+        padded_writable.first->Fill(padded_writable.second, sizeof(u32),
+                                    buffer_alias_write_value);
+        texture_cache.InvalidateMemoryFromGPU(padded_write, sizeof(u32));
+        resources.GetBufferCache().ReadMemory(padded_desc.info.data.address,
+                                              padded_desc.info.data.size);
+        std::array<u32, 8> padded_backing{};
+        Require(name, "partial buffer write preserves pitched image padding",
+                Libs::LibKernel::Memory::TryReadBacking(
+                    padded_desc.info.data.address, padded_backing.data(),
+                    sizeof(padded_backing)) &&
+                    padded_backing == std::array<u32, 8>{
+                                          half_bits, buffer_alias_write_value,
+                                          half_bits, pad0, half_bits, half_bits,
+                                          half_bits, pad1},
+                "partial buffer write corrupted pitched image padding or untouched depth texels");
       }
 
       constexpr uint64_t exact_buffer_offset = 0x90000;

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <unordered_set>
@@ -286,6 +287,7 @@ private:
 	PageManager&                                      m_page_manager;
 	BlitHelper                                        m_blit_helper;
 	TileManager                                       m_tiler;
+	std::unique_ptr<Buffer>                           m_partial_download_scratch;
 	BufferCache&                                      m_buffer_cache;
 	ResolveCache&                                     m_resolve_cache;
 	Common::SlotVector<Image>                         m_slot_images;

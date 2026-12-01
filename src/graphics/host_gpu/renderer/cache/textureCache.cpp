@@ -2098,16 +2098,75 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	bool             modified = false;
-	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-		if (image.info.data.address != address) {
-			return;
+	Common::SmallVector<ImageId, 8> image_ids;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { image_ids.push_back(id); });
+	for (const auto id: image_ids) {
+		auto&      image         = m_slot_images[id];
+		const auto range         = image.info.data;
+		const auto overlap_begin = std::max(address, range.address);
+		const auto overlap_end   = std::min(address + size, range.End());
+		const bool full_overlap  = overlap_begin == range.address && overlap_end == range.End();
+		if (!full_overlap) {
+			if (image.depth_id || !CanDownload(image)) {
+				continue;
+			}
+			if (image.IsMaybeCpuDirty()) {
+				TrackImage(id);
+				(void)image.ResolveMaybeCpuHash(image.HashGuestEdges());
+			}
+			if (image.SafeToDownload()) {
+				const auto scratch_size = Common::AlignUp(range.size, 4);
+				if (!m_partial_download_scratch ||
+				    m_partial_download_scratch->Size() < scratch_size) {
+					if (m_partial_download_scratch) {
+						m_scheduler.DeferOperation(
+						    [old = std::move(m_partial_download_scratch)]() mutable {
+							    old.reset();
+						    });
+					}
+					m_partial_download_scratch = std::make_unique<Buffer>(
+					    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+					    vk::BufferUsageFlagBits::eStorageBuffer |
+					        vk::BufferUsageFlagBits::eTransferSrc |
+					        vk::BufferUsageFlagBits::eTransferDst,
+					    scratch_size);
+				}
+				const auto for_each_unwritten_chunk = [&](const auto& step) {
+					const auto visit = [&](uint64_t slice_begin, uint64_t slice_end) {
+						for (uint64_t cursor = slice_begin; cursor < slice_end;) {
+							const uint64_t page_end =
+							    Common::AlignDown(cursor, BufferCache::CACHING_PAGESIZE) +
+							    BufferCache::CACHING_PAGESIZE;
+							const uint64_t chunk_size = std::min(slice_end, page_end) - cursor;
+							auto [dst, dst_offset] =
+							    m_buffer_cache.ObtainBuffer(cursor, chunk_size, true);
+							step(*dst, dst_offset, cursor - range.address, chunk_size);
+							cursor += chunk_size;
+						}
+					};
+					visit(range.address, overlap_begin);
+					visit(overlap_end, range.End());
+				};
+				for_each_unwritten_chunk([&](Buffer& dst, uint64_t dst_offset,
+				                             uint64_t scratch_offset, uint64_t chunk_size) {
+					m_partial_download_scratch->CopyFrom(m_scheduler.Current(), dst, dst_offset,
+					                                     scratch_offset, chunk_size);
+				});
+				DownloadImage(image, *m_partial_download_scratch, 0, range.size,
+				              image.info.resources.levels);
+				for_each_unwritten_chunk([&](Buffer& dst, uint64_t dst_offset,
+				                             uint64_t scratch_offset, uint64_t chunk_size) {
+					dst.CopyFrom(m_scheduler.Current(), *m_partial_download_scratch,
+					             scratch_offset, dst_offset, chunk_size);
+				});
+			}
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
 		m_pending_read_track.erase(id);
 		UntrackImageRead(id);
 		modified = true;
-	});
+	}
 	if (modified) {
 		m_resolve_epoch.fetch_add(1, std::memory_order_relaxed);
 	}

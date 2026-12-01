@@ -140,6 +140,30 @@ TEST(Agc, BranchLeavesNullTargetSlotsZero) {
 	                                             0x34567898u, 0x12u, 0x10000010u, 0u, 0u, 0u}));
 }
 
+TEST(Agc, SetShRegistersDirectSizeIsTwelveBytesPerRegister) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using GetSize      = uint32_t(KYTY_SYSV_ABI*)(uint32_t);
+	const auto* symbol = symbols.Find({"yUBESvCCJ4I", "Agc", "Agc", Loader::SymbolType::Func});
+	ASSERT_NE(symbol, nullptr);
+	const auto get_size = reinterpret_cast<GetSize>(symbol->vaddr);
+	for (const auto [count, bytes]: {std::pair {0u, 0u}, std::pair {1u, 12u},
+	                                 std::pair {0x15555556u, 8u},
+	                                 std::pair {0xffffffffu, 0xfffffff4u}}) {
+		EXPECT_EQ(get_size(count), bytes) << count;
+	}
+}
+
+TEST(Agc, SetShRegistersDirectSizeCoversTheWriter) {
+	// No offset is its predecessor + 1, so every register takes its own three-dword packet.
+	const std::array<ShaderRegister, 4> scattered {
+	    {{0x12u, 1u}, {0x11u, 2u}, {0x20u, 3u}, {0xffffu, 4u}}};
+	Packet<12> packet;
+	Agc::AgcCbSetShRegistersDirect(packet.Buf(), scattered.data(), scattered.size());
+	const auto bytes = static_cast<uint32_t>(packet.layout.cursor_up - packet.dw.data()) * 4u;
+	EXPECT_EQ(bytes, Agc::AgcCbSetShRegistersDirectGetSize(scattered.size()));
+}
+
 TEST(Agc, DebugRaiseExceptionFails) {
 	EXPECT_EQ(Agc::AgcDebugRaiseException(0), static_cast<int>(0x8a6d0003u));
 }
@@ -230,9 +254,9 @@ TEST(Agc, RegisterRangeAndPacketGetSizes) {
 	const std::array<ShaderRegister, 4> regs {{
 	    {0x10u, 1u}, {0x11u, 2u}, {0x20u, 3u}, {0x21u, 4u},
 	}};
-	EXPECT_EQ(Agc::AgcCbSetShRegistersDirectGetSize(regs.data(), 4u), 32u);
+	EXPECT_EQ(Agc::AgcCbSetShRegistersDirectGetSize(4u), 48u);
 	EXPECT_EQ(Agc::AgcCbSetUcRegistersDirectGetSize(regs.data(), 4u), 32u);
-	EXPECT_EQ(Agc::AgcCbSetShRegistersDirectGetSize(nullptr, 0u), 0u);
+	EXPECT_EQ(Agc::AgcCbSetShRegistersDirectGetSize(0u), 0u);
 	EXPECT_EQ(Agc::AgcDcbSetShRegisterDirectGetSize(), 12u);
 	EXPECT_EQ(Agc::AgcDcbSetUcRegisterDirectGetSize(), 12u);
 	EXPECT_EQ(Agc::AgcDcbSetUcRegistersIndirectGetSize(), 20u);
