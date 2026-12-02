@@ -2,10 +2,23 @@
 
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
 
 namespace Libs::Graphics {
+
+namespace {
+
+void ExtendPendingBounds(uint64_t address, uint64_t& min_addr, uint64_t& max_end) noexcept {
+	const uint64_t base = address & ~uint64_t {8};
+	const uint64_t end =
+	    base > UINT64_MAX - OCCLUSION_QUERY_DUMP_BYTES ? UINT64_MAX : base + OCCLUSION_QUERY_DUMP_BYTES;
+	min_addr = std::min(min_addr, base);
+	max_end  = std::max(max_end, end);
+}
+
+} // namespace
 
 // Queries no dump has read yet; past them a draw counts one sample.
 constexpr uint32_t QUERY_COUNT = 16384;
@@ -56,6 +69,7 @@ void OcclusionQueries::Dump(uint64_t address) {
 		Publish(true);
 	}
 	m_dumps.push_back({address, m_scheduler.CurrentTick(), m_begun, m_uncounted});
+	ExtendPendingBounds(address, m_min_pending_addr, m_max_pending_end);
 }
 
 void OcclusionQueries::PublishDumps(bool wait) {
@@ -107,18 +121,30 @@ void OcclusionQueries::PublishDumps(bool wait) {
 			read += count;
 		}
 	}
+	auto& context = m_scheduler.Context();
+	auto& buffers = context.GetBufferCache();
 	for (size_t i = 0; i < ready_count; ++i) {
 		const auto& dump = m_dumps[i];
 		for (; m_read < dump.queries; m_read++) {
 			m_samples += m_results[m_read % QUERY_COUNT];
 		}
+		const uint64_t base = dump.address & ~uint64_t {8};
+		if (buffers.IsRegionRegistered(base, OCCLUSION_QUERY_DUMP_BYTES)) {
+			(void)context.InvalidateMemory(base, OCCLUSION_QUERY_DUMP_BYTES);
+		}
 		WriteZPassCounters(reinterpret_cast<volatile uint64_t*>(dump.address),
 		                   m_samples + dump.uncounted, (dump.address & 8u) == 0);
 	}
+	buffers.EndDrawWindow();
+	m_min_pending_addr = UINT64_MAX;
+	m_max_pending_end  = 0;
 	if (ready_count == m_dumps.size()) {
 		m_dumps.clear();
 	} else {
 		m_dumps.erase(m_dumps.begin(), m_dumps.begin() + ready_count);
+		for (const auto& dump: m_dumps) {
+			ExtendPendingBounds(dump.address, m_min_pending_addr, m_max_pending_end);
+		}
 	}
 }
 

@@ -600,8 +600,12 @@ bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
 		return true;
 	}
 	// Metadata/decompression shaders must not export colors into the expanded image.
-	return mode == static_cast<uint8_t>(CbColorMode::FmaskDecompress) ||
-	       mode == static_cast<uint8_t>(CbColorMode::DccDecompress);
+	if (mode == static_cast<uint8_t>(CbColorMode::FmaskDecompress) ||
+	    mode == static_cast<uint8_t>(CbColorMode::DccDecompress)) {
+		FlushMdi(buffer);
+		return true;
+	}
+	return false;
 }
 
 // vertex_offset is the first vertex of non-indexed draws.
@@ -1858,6 +1862,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	if (!m_context.GetOcclusionQueries().Empty()) {
+		m_context.GetOcclusionQueries().Publish(false);
+	}
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -1949,6 +1956,9 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	if (!m_context.GetOcclusionQueries().Empty()) {
+		m_context.GetOcclusionQueries().Publish(false);
+	}
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 

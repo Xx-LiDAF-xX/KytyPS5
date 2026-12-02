@@ -287,7 +287,17 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	auto& queries = m_renderer.GetOcclusionQueries();
+	if (!queries.Empty()) {
+		queries.Publish(false);
+	}
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		if (queries.IntersectsPending(reinterpret_cast<uint64_t>(addr), sizeof(T))) {
+			queries.Publish(true);
+			if (TestWaitRegMemValue(*addr, ref, mask, func)) {
+				return;
+			}
+		}
 		SuspendPm4();
 		return;
 	}
@@ -1119,9 +1129,13 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	    (interrupt_selector == 1 && !IsAsyncComputeQueue())) {
 		data_sel = 0;
 	}
+	if (GetScheduler().Active() && !CurrentBuffer().IsInvalid()) {
+		m_renderer.GetRenderExecutor().FlushMdi(CurrentBuffer());
+	}
 	// A GL2 writeback makes GPU writes CPU-visible even without a signal.
 	if (gl2_writeback) {
 		WriteBackImages();
+		m_renderer.GetOcclusionQueries().Publish(true);
 	}
 	if (data_sel == 0 && !interrupt) {
 		return;
@@ -1247,6 +1261,12 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				if (!CurrentBuffer().IsInvalid()) {
 					m_renderer.GetRenderExecutor().FlushMdi(CurrentBuffer());
 				}
+				const uint64_t dump_base = event_address & ~uint64_t {8};
+				auto&          buffers   = m_renderer.GetBufferCache();
+				if (buffers.HasGpuDirtyBytes(dump_base, OCCLUSION_QUERY_DUMP_BYTES) ||
+				    buffers.WriteBackTick(dump_base, OCCLUSION_QUERY_DUMP_BYTES) != 0) {
+					(void)m_renderer.InvalidateMemory(dump_base, OCCLUSION_QUERY_DUMP_BYTES);
+				}
 				queries.Dump(event_address);
 				break;
 			}
@@ -1294,6 +1314,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	ClearBatchState();
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushMdi(command);
+	m_renderer.GetOcclusionQueries().Publish(true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	(void)m_renderer.GetBufferCache().StageAsyncWritebacks();
 	GetScheduler().DeferPriorityOperation(

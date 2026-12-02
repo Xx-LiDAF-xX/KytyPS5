@@ -34110,6 +34110,77 @@ TestCase VectorSpecialF32FlushesDenormalInputs() {
            O::V_SQRT_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
 }
 
+TestCase VectorSpecialF32DomainEdges() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "VectorSpecialF32DomainEdges";
+  auto &code = test.code;
+  const auto load = [&](u32 vgpr, u32 bits) {
+    AppendVMovU32(&code, 30, static_cast<u32>(test.initial.size()) * 4u);
+    AppendBufferLoadDword(&code, vgpr, 30);
+    test.initial.push_back(bits);
+    test.expected.push_back(bits);
+  };
+  const auto store = [&](u32 vgpr, u32 bits) {
+    AppendStoreVgpr(&code, vgpr, static_cast<u32>(test.expected.size()));
+    test.initial.push_back(0u);
+    test.expected.push_back(bits);
+  };
+  struct Case {
+    u32 input, log2, rsq, sqrt;
+  };
+  constexpr Case cases[] = {
+      {0x00000000u, 0xff800000u, 0x7f800000u, 0x00000000u}, // +0.0f
+      {0x80000000u, 0xff800000u, 0xff800000u, 0x80000000u}, // -0.0f
+      {0x00000001u, 0xff800000u, 0x7f800000u, 0x00000000u}, // +denorm
+      {0x80000001u, 0xff800000u, 0xff800000u, 0x80000000u}, // -denorm
+      {0xbf800000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u}, // -1.0f
+      {0xff800000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u}, // -INF
+      {0x7f800000u, 0x7f800000u, 0x00000000u, 0x7f800000u}, // +INF
+      {0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u}, // qNaN
+      {0x7f800001u, 0x7fc00001u, 0x7fc00001u, 0x7fc00001u}, // sNaN
+  };
+  for (const auto &c : cases) {
+    load(0, c.input);
+    code.push_back(EncodeVop1(0x27, 1, Vgpr(0)));
+    code.push_back(EncodeVop1(0x2e, 2, Vgpr(0)));
+    code.push_back(EncodeVop1(0x33, 3, Vgpr(0)));
+    store(1, c.log2);
+    store(2, c.rsq);
+    store(3, c.sqrt);
+  }
+  load(4, 0x40a00000u); // 5.0f
+  load(5, 0x00000000u); // 0.0f
+  for (const u32 base : {0x00000000u, 0x80000000u, 0x00000001u, 0xbf800000u}) {
+    load(0, base);
+    code.push_back(EncodeVop1(0x27, 1, Vgpr(0)));
+    code.push_back(EncodeVop2(0x08, 2, Vgpr(1), 4));
+    code.push_back(EncodeVop1(0x25, 3, Vgpr(2)));
+    code.push_back(EncodeVop2(0x10, 6, Vgpr(3), 5));
+    store(6, 0x00000000u);
+  }
+  load(0, 0xbf800000u);
+  AppendVop3(&code, 0x1a7, 1, Vgpr(0), 0, 0, 0, 0, true);
+  AppendVop3(&code, 0x1ae, 2, Vgpr(0), 0, 0, 0, 0, true);
+  AppendVop3(&code, 0x1b3, 3, Vgpr(0), 0, 0, 0, 0, true);
+  store(1, 0x00000000u);
+  store(2, 0x00000000u);
+  store(3, 0x00000000u);
+  for (const u32 nan_or_neg : {0x7fc00000u, 0x7f800001u, 0xbf800000u}) {
+    load(0, nan_or_neg);
+    code.push_back(EncodeVop1(0x07, 1, Vgpr(0)));
+    code.push_back(EncodeVop1(0x08, 2, Vgpr(0)));
+    store(1, 0u);
+    store(2, nan_or_neg == 0xbf800000u ? 0xffffffffu : 0u);
+  }
+  AppendEnd(&code);
+  test.opcodes = {O::V_MOV_B32,       O::BUFFER_LOAD_DWORD, O::V_LOG_F32,
+                  O::V_RSQ_F32,       O::V_SQRT_F32,        O::V_MUL_F32,
+                  O::V_EXP_F32,       O::V_MAX_F32,         O::V_CVT_U32_F32,
+                  O::V_CVT_I32_F32,   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 TestCase VectorCompareInteger64Edges() {
   using O = ShaderOpcode;
   constexpr std::array<std::array<uint64_t, 2>, 10> pairs{{
@@ -51097,6 +51168,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorFrexpF32Edges);
   AddCase(CvtF32ToIntSaturatesNaNAndOutOfRange);
   AddCase(VectorSpecialF32FlushesDenormalInputs);
+  AddCase(VectorSpecialF32DomainEdges);
   AddCase(VectorRcpIflagF32IntegerReciprocal);
   AddCase(VectorCompareF64Edges);
   AddCase(VectorCompareInteger64Edges);
@@ -58751,6 +58823,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, Vop3FloatConversions(32));
     RunCase(&vulkan, Vop3FloatConversions(64));
     RunCase(&vulkan, VectorFloatConversionOps());
+    RunCase(&vulkan, VectorSpecialF32DomainEdges());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cvt-pkrtz-only") == 0) {

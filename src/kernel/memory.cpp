@@ -811,6 +811,10 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
 			return false;
 		}
+		if (auto& queries = GetGpuResources().GetOcclusionQueries();
+		    queries.IntersectsPending(vaddr, size)) {
+			queries.Publish(true);
+		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			buffers.ReadMemory(vaddr, size);

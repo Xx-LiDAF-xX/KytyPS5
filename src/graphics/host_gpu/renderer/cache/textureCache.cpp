@@ -1156,15 +1156,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	}
 	const auto  range = desc.info.metadata.range;
 	const auto& view  = desc.view_info;
-	ImageDesc   effective_desc = desc;
 	{
 		std::scoped_lock lock {m_lock};
-		auto& image = m_slot_images[id];
-		if (image.info.metadata.clear_register_valid && !desc.info.metadata.clear_register_valid) {
-			effective_desc.info.metadata.clear_register_valid = true;
-			effective_desc.info.metadata.clear_word           = image.info.metadata.clear_word;
-		}
-		image.info.metadata = effective_desc.info.metadata;
+		auto& image         = m_slot_images[id];
+		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile clear flag.
 		m_surface_metas.erase(range.address);
 		if (range.size == 0 || view.level_count != 1) {
@@ -1209,7 +1204,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		uint32_t keys = 0;
 		for (uint32_t key = 0; key < clears.size(); key++) {
 			clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
-			if (DecodeColorClear(effective_desc, static_cast<uint8_t>(key << 5u),
+			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 5u),
 			                     clears[key].clearValue.color)) {
 				keys |= 1u << key;
 			}
@@ -1284,7 +1279,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			EXIT("TextureCache: failed to read color metadata backing\n");
 		}
 		vk::ClearValue clear {};
-		if (!DecodeColorClear(effective_desc, code, clear.color)) {
+		if (!DecodeColorClear(desc, code, clear.color)) {
 			continue;
 		}
 		std::array<uint8_t, MetadataBlockSize> block;

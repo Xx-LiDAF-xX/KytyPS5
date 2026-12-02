@@ -16,8 +16,9 @@ struct GraphicContext;
 
 // The guest's query results (16-byte aligned): a begin/end pair of running z-pass counters per DB,
 // 16 bytes apart; bit 63 marks a written counter. A query's samples are the sum of end - begin.
-constexpr uint32_t OCCLUSION_QUERY_DBS   = 16;
-constexpr uint64_t OCCLUSION_QUERY_READY = 1ull << 63u;
+constexpr uint32_t OCCLUSION_QUERY_DBS        = 16;
+constexpr uint64_t OCCLUSION_QUERY_READY      = 1ull << 63u;
+constexpr uint64_t OCCLUSION_QUERY_DUMP_BYTES = OCCLUSION_QUERY_DBS * 2 * sizeof(uint64_t);
 
 // A dump of the running count, all of it in DB 0. A begin also clears its end counters before
 // setting the begin ready bits; an end writes the last DB ready bit after DB 0's counter lands.
@@ -63,6 +64,25 @@ template <typename DumpRange, typename IsFreeFn>
 	return ready_count;
 }
 
+template <typename DumpRange>
+[[nodiscard]] inline bool OcclusionDumpsIntersectRange(const DumpRange& dumps, uint64_t vaddr,
+                                                       uint64_t size) noexcept {
+	if (size == 0) {
+		return false;
+	}
+	const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	for (const auto& dump: dumps) {
+		const uint64_t base     = dump.address & ~uint64_t {8};
+		const uint64_t dump_end = base > UINT64_MAX - OCCLUSION_QUERY_DUMP_BYTES
+		                              ? UINT64_MAX
+		                              : base + OCCLUSION_QUERY_DUMP_BYTES;
+		if (vaddr < dump_end && end > base) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The guest's z-pass counters from host occlusion queries: a draw counts its samples while a guest
 // query is open, and the dumps' counters are written before the guest can see the GPU ran them.
 class OcclusionQueries {
@@ -74,6 +94,16 @@ public:
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 	[[nodiscard]] bool IsOpen() const noexcept { return m_open > 0; }
 	[[nodiscard]] bool Empty() const noexcept { return m_dumps.empty(); }
+	[[nodiscard]] bool IntersectsPending(uint64_t vaddr, uint64_t size) const noexcept {
+		if (m_dumps.empty() || size == 0) {
+			return false;
+		}
+		const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+		if (vaddr >= m_max_pending_end || end <= m_min_pending_addr) {
+			return false;
+		}
+		return OcclusionDumpsIntersectRange(m_dumps, vaddr, size);
+	}
 
 	// In the draw's rendering: the query that counts its samples, or -1.
 	[[nodiscard]] int32_t Begin(vk::CommandBuffer command) {
@@ -112,7 +142,9 @@ private:
 	vk::QueryControlFlags    m_control;
 	std::vector<PendingDump> m_dumps;
 	std::vector<uint64_t>    m_results;
-	uint32_t                 m_open      = 0;
+	uint64_t                 m_min_pending_addr = UINT64_MAX;
+	uint64_t                 m_max_pending_end  = 0;
+	uint32_t                 m_open             = 0;
 	uint64_t                 m_begun     = 0;
 	uint64_t                 m_read      = 0;
 	uint64_t                 m_samples   = 0;

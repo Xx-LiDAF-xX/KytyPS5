@@ -89,7 +89,7 @@ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties)
 		uuid[i * 2 + 1] = hex[properties.pipelineCacheUUID[i] & 0xfu];
 	}
 	// Driver cache entries already distinguish shader code and pipeline state across builds.
-	return fmt::format("KytyPC3:{:08x}:{:08x}:{:08x}:{}\n",
+	return fmt::format("KytyPC4:{:08x}:{:08x}:{:08x}:{}\n",
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
 }
 

@@ -333,6 +333,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		return false;
 	}
 
+	FlushMdi(buffer);
 	auto  read_desc  = MakeDepthTargetDesc(buffer, z);
 	auto  write_desc = MakeDepthTargetDesc(buffer, z, true);
 	auto& cache      = m_context.GetTextureCache();

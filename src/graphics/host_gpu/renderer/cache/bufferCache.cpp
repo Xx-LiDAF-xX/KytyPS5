@@ -547,6 +547,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	if (auto& queries = m_scheduler.Context().GetOcclusionQueries();
+	    queries.IntersectsPending(vaddr, size)) {
+		queries.Publish(true);
+	}
 
 	const bool can_stream = !is_written &&
 	                        (!is_texel_buffer || !m_texture_cache.FindImageFromRange(vaddr, size)) &&
@@ -581,7 +585,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 
-	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
+	if (IsBufferInvalid(id) || m_slot_buffers[id].is_deleted ||
+	    !m_slot_buffers[id].IsInBounds(vaddr, size)) {
 		id = FindBuffer(vaddr, size);
 	}
 	auto& buffer = m_slot_buffers[id];
@@ -595,6 +600,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
+	if (auto& queries = m_scheduler.Context().GetOcclusionQueries();
+	    queries.IntersectsPending(vaddr, size)) {
+		queries.Publish(true);
+	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
@@ -656,6 +665,12 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		EXIT("BufferCache: invalid copy range, src=0x%016" PRIx64 " dst=0x%016" PRIx64
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
+	}
+	if (src_memory) {
+		if (auto& queries = m_scheduler.Context().GetOcclusionQueries();
+		    queries.IntersectsPending(src_vaddr, size)) {
+			queries.Publish(true);
+		}
 	}
 	// A copy into whole levels of a GPU-written image lands on its GPU contents, not stale guest
 	// bytes, while no buffer holds the range.

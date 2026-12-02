@@ -59,23 +59,47 @@ uint32_t EmitFMinMax3(EmitterState& state, uint32_t a, uint32_t b, uint32_t c, b
 }
 
 uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
-	// Clamping first keeps the truncating conversion defined; NaN and values past the largest
-	// float below the integer limit are selected afterwards.
+	// Sanitize NaN before NClamp so OpConvertFToS/OpConvertFToU never sees a NaN operand on
+	// hosts where NClamp propagates NaN.
+	const auto is_nan   = Unary(state, spv::OpIsNan, TypeBool(state), src);
+	const auto safe_src = Select(state, TypeF32(state), is_nan, ConstantF32(state, 0), src);
 	const auto clamped =
 	    EmitExt(state, TypeF32(state), GLSLstd450NClamp,
-	            {src, ConstantF32(state, signed_value ? 0xcf000000u : 0u),
+	            {safe_src, ConstantF32(state, signed_value ? 0xcf000000u : 0u),
 	             ConstantF32(state, signed_value ? 0x4effffffu : 0x4f7fffffu)});
 	const auto converted = signed_value
 	                           ? Unary(state, spv::OpBitcast, TypeU32(state),
 	                                   Unary(state, spv::OpConvertFToS, TypeI32(state), clamped))
 	                           : Unary(state, spv::OpConvertFToU, TypeU32(state), clamped);
-	const auto above     = Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), src,
+	const auto above     = Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), safe_src,
 	                              ConstantF32(state, signed_value ? 0x4f000000u : 0x4f800000u));
 	const auto high =
 	    Select(state, TypeU32(state), above,
 	           ConstantU32(state, signed_value ? 0x7fffffffu : 0xffffffffu), converted);
-	return Select(state, TypeU32(state), Unary(state, spv::OpIsNan, TypeBool(state), src),
-	              ConstantU32(state, 0), high);
+	return Select(state, TypeU32(state), is_nan, ConstantU32(state, 0), high);
+}
+
+template <typename ZeroValueFn>
+uint32_t EmitDomainGuardedUnaryF32(EmitterState& state, uint32_t arg0, GLSLstd450 op,
+                                   ZeroValueFn&& zero_value) {
+	const auto source = EmitFlushF32DenormToSignedZero(state, arg0);
+	if (state.profile.relaxed_float) {
+		return EmitExt(state, TypeF32(state), op, {source});
+	}
+	const auto zero     = ConstantF32(state, 0);
+	const auto positive = Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), source, zero);
+	const auto safe     = Select(state, TypeF32(state), positive, source,
+	                             ConstantF32(state, 0x3f800000u));
+	const auto value    = EmitExt(state, TypeF32(state), op, {safe});
+	const auto bits     = EmitBitcastF32ToU32(state, source);
+	const auto quiet_nan =
+	    EmitBitcastU32ToF32(state, EmitOrU32(state, bits, ConstantU32(state, 0x00400000u)));
+	const auto is_zero = Binary(state, spv::OpFOrdEqual, TypeBool(state), source, zero);
+	const auto is_neg  = Binary(state, spv::OpFOrdLessThan, TypeBool(state), source, zero);
+	const auto non_pos = Select(
+	    state, TypeF32(state), is_zero, zero_value(source, bits),
+	    Select(state, TypeF32(state), is_neg, ConstantF32(state, 0x7fc00000u), quiet_nan));
+	return Select(state, TypeF32(state), positive, value, non_pos);
 }
 
 } // namespace
@@ -290,13 +314,17 @@ uint32_t EmitFPRecipIFlag32(EmitterState& state, uint32_t arg0) {
 }
 
 uint32_t EmitFPRecipSqrt32(EmitterState& state, uint32_t arg0) {
-	return EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt,
-	               {EmitFlushF32DenormToSignedZero(state, arg0)});
+	return EmitDomainGuardedUnaryF32(
+	    state, arg0, GLSLstd450InverseSqrt, [&](uint32_t, uint32_t bits) {
+		    return EmitBitcastU32ToF32(
+		        state, EmitOrU32(state, EmitAndConstant(state, bits, 0x80000000u),
+		                         ConstantU32(state, 0x7f800000u)));
+	    });
 }
 
 uint32_t EmitFPSqrt(EmitterState& state, uint32_t arg0) {
-	return EmitExt(state, TypeF32(state), GLSLstd450Sqrt,
-	               {EmitFlushF32DenormToSignedZero(state, arg0)});
+	return EmitDomainGuardedUnaryF32(
+	    state, arg0, GLSLstd450Sqrt, [](uint32_t source, uint32_t) { return source; });
 }
 
 uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0) {
@@ -305,8 +333,9 @@ uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0) {
 }
 
 uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0) {
-	return EmitExt(state, TypeF32(state), GLSLstd450Log2,
-	               {EmitFlushF32DenormToSignedZero(state, arg0)});
+	return EmitDomainGuardedUnaryF32(state, arg0, GLSLstd450Log2, [&](uint32_t, uint32_t) {
+		return ConstantF32(state, 0xff800000u);
+	});
 }
 
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1) {

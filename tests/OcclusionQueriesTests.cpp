@@ -82,10 +82,37 @@ void TestOverlappingPublishablePrefix() {
 	CHECK(CountPublishableOcclusionDumps(
 	          trailing_begin, [](uint64_t tick) { return tick <= 3; }) == 2);
 }
+
+void TestPendingRangeIntersection() {
+	const std::array<FakeDump, 0> empty {};
+	CHECK(!OcclusionDumpsIntersectRange(empty, 0x1000u, 256u));
+
+	const std::array<FakeDump, 3> dumps {{
+	    {.address = 0x1000u, .tick = 1},
+	    {.address = 0x1008u, .tick = 1},
+	    {.address = 0x4008u, .tick = 2},
+	}};
+	CHECK(!OcclusionDumpsIntersectRange(dumps, 0x1000u, 0u));
+	CHECK(!OcclusionDumpsIntersectRange(dumps, 0x0f00u, 0x100u));
+	CHECK(OcclusionDumpsIntersectRange(dumps, 0x0f00u, 0x101u));
+	CHECK(OcclusionDumpsIntersectRange(dumps, 0x1008u, 8u));
+	CHECK(OcclusionDumpsIntersectRange(dumps, 0x10f8u, 8u));
+	CHECK(!OcclusionDumpsIntersectRange(dumps, 0x1100u, 0x100u));
+	CHECK(!OcclusionDumpsIntersectRange(dumps, 0x2000u, 0x2000u));
+	CHECK(OcclusionDumpsIntersectRange(dumps, 0x40f0u, 0x10u));
+	CHECK(!OcclusionDumpsIntersectRange(dumps, 0x4100u, 0x100u));
+
+	const std::array<FakeDump, 1> near_max {{
+	    {.address = UINT64_MAX - 0x40u, .tick = 3},
+	}};
+	CHECK(OcclusionDumpsIntersectRange(near_max, UINT64_MAX - 16u, 64u));
+	CHECK(!OcclusionDumpsIntersectRange(dumps, UINT64_MAX - 16u, 64u));
+}
 } // namespace
 
 int main() {
 	TestCounters();
 	TestOverlappingPublishablePrefix();
+	TestPendingRangeIntersection();
 	std::puts("Occlusion query tests passed");
 }
