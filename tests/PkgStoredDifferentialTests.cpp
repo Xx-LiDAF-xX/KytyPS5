@@ -19,14 +19,22 @@
 #include <vector>
 
 // Standalone Check-style differential harness for single-chunk stored / bare
-// blocks. No Kraken decoder is implemented here: the real package is only
-// walked through Ps5InnerImage to locate a verbatim stored block, and Kraken
-// blocks are asserted to stay PENDING (UnsupportedCompression).
+// blocks. The real package is walked through Ps5InnerImage to locate a verbatim
+// stored block and a Kraken block; the Kraken block is decoded through the
+// general path and must either match the current contract or be reported as an
+// unsupported variant, never fabricated.
 //
 // Build (from the repository root; no CMake registration):
 //   g++ -std=c++20 -Isrc -I$BUILD_DIR
 //       tests/PkgStoredDifferentialTests.cpp
-//       src/common/pkg/kraken/storedChunk.cpp src/common/pkg/kraken/entropyArray.cpp
+//       src/common/pkg/kraken/bitReader.cpp src/common/pkg/kraken/huffman.cpp
+//       src/common/pkg/kraken/entropyArray.cpp
+//       src/common/pkg/kraken/huffmanTables.cpp
+//       src/common/pkg/kraken/codeLengthsOldForm.cpp
+//       src/common/pkg/kraken/storedArraysDecode.cpp
+//       src/common/pkg/kraken/chunkFrame.cpp
+//       src/common/pkg/kraken/fullBlockGeneral.cpp
+//       src/common/pkg/kraken/storedChunk.cpp
 //       src/common/pkg/packageSource.cpp src/common/pkg/ps5Fih.cpp
 //       src/common/pkg/ps5Cnt.cpp src/common/pkg/ps5OuterPfs.cpp
 //       src/common/pkg/ps5Naps.cpp src/common/pkg/ps5InnerImage.cpp
@@ -267,18 +275,33 @@ void TestSyntheticBareEntropy() {
 	            Hex(Sha256(decoded)).c_str());
 }
 
-void TestKrakenPending() {
-	// Synthetic Kraken block: the stub must refuse it, not fabricate bytes.
+void TestKrakenContract() {
+	// Malformed caller geometry: an empty payload with a nonzero stored size is
+	// Corrupt, and the size check must run before the decoder.
+	InnerBlockInfo empty;
+	empty.kind = InnerBlockKind::Kraken;
+	empty.storedSize = 4;
+	empty.uncompressedSize = 8;
+	std::vector<uint8_t> decoded(empty.uncompressedSize, 0xA5);
+	Check(Throws(PkgError::Corrupt,
+	             [&] {
+		             Common::Pkg::DecodeInnerBlock(empty, std::span<const uint8_t>{},
+		                                           decoded);
+	             }),
+	      "empty Kraken payload with a nonzero stored size is Corrupt");
+
+	// Well-formed geometry with unverified framing: the dispatcher reports the
+	// variant as unsupported instead of fabricating output.
 	InnerBlockInfo info;
 	info.kind = InnerBlockKind::Kraken;
 	info.storedSize = 4;
 	info.uncompressedSize = 8;
-	std::vector<uint8_t> decoded(info.uncompressedSize, 0xA5);
 	const std::vector<uint8_t> payload = {1, 2, 3, 4};
 	Check(Throws(PkgError::UnsupportedCompression,
 	             [&] { Common::Pkg::DecodeInnerBlock(info, payload, decoded); }),
-	      "synthetic Kraken block is UnsupportedCompression (PENDING)");
-	std::printf("SYNTH kraken: PENDING (UnsupportedCompression asserted)\n");
+	      "an unverified Kraken variant is UnsupportedCompression");
+	std::printf("SYNTH kraken: Corrupt on bad geometry, UnsupportedCompression on gated "
+	            "variant\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +404,10 @@ void TestRealTabsStored(int argc, char** argv) {
 	std::printf("REAL stored=%zu kraken=%zu blocks=%zu\n", storedCount, krakenCount,
 	            inner->BlockCount());
 
-	// A real Kraken block stays PENDING: no decoder, just the explicit refusal.
+	// A real Kraken block goes through the current decoder contract: it either
+	// decodes to the requested output size, or reports a gated variant as
+	// UnsupportedCompression. Passing an empty payload here would only assert
+	// the Corrupt size check and never exercise the decoder.
 	Check(krakenIndex < inner->BlockCount(), "the image has a Kraken block");
 	const Ps5InnerImage::UBlock& kraken = inner->GetBlock(krakenIndex);
 	InnerBlockInfo krakenInfo;
@@ -391,26 +417,35 @@ void TestRealTabsStored(int argc, char** argv) {
 	krakenInfo.uncompressedSize = kraken.uncompressed;
 	krakenInfo.flags = kraken.flags;
 	krakenInfo.evenComp = kraken.evenComp;
-	std::vector<uint8_t> krakenDst(kraken.uncompressed);
-	Check(Throws(PkgError::UnsupportedCompression,
-	             [&] {
-		             Common::Pkg::DecodeInnerBlock(krakenInfo, std::span<const uint8_t>{},
-		                                           krakenDst);
-	             }),
-	      "real Kraken block is UnsupportedCompression (PENDING)");
+	std::vector<uint8_t> krakenPayload(kraken.compressed);
+	imageFile.ReadExactAt(krakenPayload.data(), krakenPayload.size(), kraken.onDisk);
+	std::vector<uint8_t> krakenDst(kraken.uncompressed, 0xA5);
+	bool krakenDecoded = false;
+	try {
+		Common::Pkg::DecodeInnerBlock(krakenInfo, krakenPayload, krakenDst);
+		krakenDecoded = true;
+	} catch (const PkgException& exception) {
+		Check(exception.Code() == PkgError::UnsupportedCompression,
+		      "a real Kraken block fails only as an unsupported variant");
+	}
+	Check(!krakenDecoded ||
+	          std::any_of(krakenDst.begin(), krakenDst.end(),
+	                      [](uint8_t byte) { return byte != 0xA5; }),
+	      "a decoded Kraken block overwrites the destination");
 	std::printf("VECTOR[1] kraken: index=%zu logical=0x%" PRIx64 " comp=%" PRIu32
-	            " uncomp=%" PRIu32 " PENDING (UnsupportedCompression asserted)\n",
+	            " uncomp=%" PRIu32 " %s\n",
 	            krakenIndex, static_cast<uint64_t>(kraken.logical), kraken.compressed,
-	            kraken.uncompressed);
+	            kraken.uncompressed,
+	            krakenDecoded ? "decoded" : "UnsupportedCompression (gated variant)");
 }
 
 int Run(int argc, char** argv) {
 	TestSyntheticStored();
 	TestSyntheticSparse();
 	TestSyntheticBareEntropy();
-	TestKrakenPending();
+	TestKrakenContract();
 	TestRealTabsStored(argc, argv);
-	std::printf("PkgStoredDifferentialTests: all cases passed (Kraken decode PENDING)\n");
+	std::printf("PkgStoredDifferentialTests: all cases passed\n");
 	return 0;
 }
 

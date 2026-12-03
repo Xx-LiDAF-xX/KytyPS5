@@ -23,7 +23,7 @@
 // Build (same TUs as KrakenUnitTests plus the ps5*.cpp readers):
 //   g++ -std=c++20 -Isrc -I$BUILD_DIR \
 //     tests/KrakenVectorTests.cpp \
-//     src/common/pkg/kraken/{bitReader,entropyArray,huffman}.cpp \
+//     src/common/pkg/kraken/{bitReader,entropyArray,huffman,huffmanTables,codeLengthsOldForm,storedArraysDecode,chunkFrame,fullBlockGeneral}.cpp \
 //     src/common/pkg/{packageSource,ps5Fih,ps5Cnt,ps5OuterPfs,ps5Naps,ps5InnerImage,ps5Package}.cpp \
 //     -o build/kyty-kraken-vector-tests
 //
@@ -31,12 +31,11 @@
 //   build/kyty-kraken-vector-tests [package.pkg]
 //   (default: the TABS fake-signed package under a local FPKG supplied via KYTY_TEST_PKG)
 //
-// This test does NOT decompress anything, and no decoded bytes are embedded
-// here. It parses FIH/CNT/outer PFS/NAPS with the existing readers, prints raw
-// stored-payload hashes and geometry, and carries the offline oracle's VERIFIED
-// decoded-output references as hex strings (SHA-256 plus first/last 16 bytes).
-// Decoded-output comparison stays PENDING while the stub rejects Kraken blocks
-// with UnsupportedCompression; that rejection is asserted, not hidden.
+// The harness parses FIH/CNT/outer PFS/NAPS with the existing readers, prints
+// raw stored-payload hashes and geometry, and carries the offline oracle's
+// VERIFIED decoded-output references as hex strings (SHA-256 plus first/last 16
+// bytes). Kraken blocks are decoded by the general path; blocks whose variant
+// is still gated report UnsupportedCompression instead of fabricating bytes.
 
 namespace {
 
@@ -89,6 +88,17 @@ uint64_t Fnv1a64(std::span<const uint8_t> bytes) {
 	return hash;
 }
 
+std::string BytesToHex(std::span<const uint8_t> bytes) {
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string text;
+	text.reserve(bytes.size() * 2);
+	for (uint8_t byte: bytes) {
+		text.push_back(digits[byte >> 4]);
+		text.push_back(digits[byte & 0x0F]);
+	}
+	return text;
+}
+
 std::string DefaultPackagePath() {
 	const char* path = std::getenv("KYTY_TEST_PKG");
 	return path != nullptr ? std::string(path) : std::string();
@@ -128,8 +138,8 @@ struct OracleExpectation {
 // Entry 0 is the task-designated TABS KRAKEN[0] target block; entries 1-5 are
 // the five smallest genuine Kraken blocks. They are keyed by payload hash
 // because the generated VECTOR[1..4] are different blocks, so a positional
-// mapping would be false. This build has no decoder, so these remain reference
-// data only: they are validated/reprinted and decode stays PENDING.
+// mapping would be false. The harness compares the decoder's first/last 16
+// decoded bytes against these references whenever a generated vector matches.
 constexpr std::array<OracleExpectation, 6> kExpected = {{
     {0xa0d8c438dc4150caULL, "target-KRAKEN[0]-comp282",
      "1258f566e799b42467de22e334e22497e823c824ef0451e56907777af1970f49",
@@ -178,9 +188,9 @@ void ValidateOracleTable() {
 	}
 }
 
-// Hex-string compare for the decoder that will eventually replace the stub.
-// Kept unused until such a decoder exists; it is the intended verification
-// path (SHA-256 + first/last-16 hex), not a copy of any decoded payload.
+// Hex-string compare for decoded output. Kept as the intended verification
+// path (SHA-256 + first/last-16 hex) for callers that compute a digest; the
+// vector probe below compares the boundary slices directly.
 [[maybe_unused]] bool MatchesOracle(uint64_t payloadFnv1a64,
                                     std::string_view outputSha256,
                                     std::string_view first16Hex,
@@ -363,25 +373,49 @@ int Run(int argc, char** argv) {
 	Check(storedTested > 0, "at least one stored block decoded through the stub");
 	Check(sparseControlOk, "sparse block decodes to zeros through the stub");
 
-	// Kraken blocks stay pending: the stub must refuse them, not fabricate bytes.
-	bool refused = false;
-	if (!vectors.empty()) {
-		const size_t index = vectors.front().index;
-		const Ps5InnerImage::UBlock& block = inner->GetBlock(index);
+	// (5) Kraken vectors through the current decoder contract. The payload is
+	// read from the package: an empty buffer with a nonzero stored size is a
+	// malformed input, not a stand-in for a real block.
+	size_t krakenDecoded = 0;
+	size_t krakenPending = 0;
+	for (const VectorRecord& vector: vectors) {
+		const Ps5InnerImage::UBlock& block = inner->GetBlock(vector.index);
 		const InnerBlockInfo info = MakeInfo(block, InnerBlockKind::Kraken);
-		const std::vector<uint8_t> payload(0);
-		std::vector<uint8_t> decoded(block.uncompressed);
+		std::vector<uint8_t> payload(block.compressed);
+		imageFile.ReadExactAt(payload.data(), payload.size(), block.onDisk);
+		std::vector<uint8_t> decoded(block.uncompressed, 0xA5);
 		try {
 			DecodeInnerBlock(info, payload, decoded);
+			++krakenDecoded;
+			const OracleExpectation* expected = FindOracle(vector.hash);
+			if (expected != nullptr) {
+				Check(decoded.size() >= 16,
+				      "oracle-decoded block covers its boundary slices");
+				Check(SameHex(BytesToHex(std::span<const uint8_t>(decoded).first(16)),
+				              expected->first16Hex),
+				      "decoded Kraken first16 matches the verified reference");
+				Check(SameHex(BytesToHex(std::span<const uint8_t>(decoded).last(16)),
+				              expected->last16Hex),
+				      "decoded Kraken last16 matches the verified reference");
+				std::printf("KrakenVectorTests: KRAKEN[%zu] decoded and matches oracle %s\n",
+				            vector.index, expected->label);
+			}
 		} catch (const PkgException& exception) {
-			refused = exception.Code() == PkgError::UnsupportedCompression;
+			Check(exception.Code() == PkgError::UnsupportedCompression,
+			      "a Kraken vector fails only as an unsupported variant");
+			++krakenPending;
+			std::printf("KrakenVectorTests: KRAKEN[%zu] pending: %s\n", vector.index,
+			            exception.what());
 		}
 	}
-	Check(refused, "Kraken block is reported as UnsupportedCompression by the stub");
-	std::printf("KrakenVectorTests: Kraken decode PENDING (no decoder; stub rejects with "
-	            "UnsupportedCompression)\n");
-	std::printf("KrakenVectorTests: all cases passed (verified references wired; "
-	            "decoded-output comparison PENDING until a decoder exists)\n");
+	if (!vectors.empty()) {
+		Check(krakenDecoded > 0, "at least one Kraken vector decodes through the general path");
+	} else {
+		std::printf("KrakenVectorTests: no Kraken vectors; decode probe skipped\n");
+	}
+	std::printf("KrakenVectorTests: Kraken vectors decoded=%zu pending=%zu\n", krakenDecoded,
+	            krakenPending);
+	std::printf("KrakenVectorTests: all cases passed\n");
 	return 0;
 }
 

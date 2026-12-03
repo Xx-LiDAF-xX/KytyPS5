@@ -148,6 +148,7 @@ public:
         }
         const uint32_t turned = Rotate(m_window | 1u, take);
         m_free += static_cast<int>(take);
+        m_bitsRead += take;
         const uint32_t mask = (uint32_t {2} << take) - 1u;
         m_window = turned & ~mask;
         const uint32_t raw =
@@ -156,6 +157,9 @@ public:
         distance = -static_cast<int32_t>(raw);
         return true;
     }
+
+    // Bits this reader has consumed from its end of the shared trailing span.
+    [[nodiscard]] uint64_t BitsRead() const noexcept { return m_bitsRead; }
 
 private:
     static uint32_t Rotate(uint32_t value, unsigned n) noexcept {
@@ -194,6 +198,7 @@ private:
     bool m_fromFront;
     uint32_t m_window = 0;
     int m_free = 24;
+    uint64_t m_bitsRead = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -213,16 +218,23 @@ public:
 
     bool ReadLength(uint32_t& value) {
         uint32_t zeros = 0;
-        while (zeros < 32u && ((m_bits >> (31u - zeros)) & 1u) == 0u) {
+        while (zeros < 32u) {
+            if (m_avail <= zeros) {
+                // The zero run would run past the bytes that actually exist.
+                return false;
+            }
+            if (((m_bits >> (31u - zeros)) & 1u) != 0u) {
+                break;
+            }
             ++zeros;
         }
-        if (zeros > 12u) {
+        if (zeros > 12u || m_avail < zeros) {
             return false;
         }
         Take(zeros);
         Refill();
         const uint32_t width = zeros + 7u;
-        if (width > 24u) {
+        if (width > 24u || m_avail < width) {
             return false;
         }
         const uint32_t raw = Take(width);
@@ -235,20 +247,24 @@ private:
     void Refill() {
         while (m_bit_pos > 0) {
             uint32_t byte = 0;
+            bool real = false;
             if (m_forward) {
                 if (m_p < m_bytes.size()) {
                     byte = m_bytes[m_p];
-                }
-                ++m_p;
-            } else {
-                if (m_p > 0) {
-                    --m_p;
+                    real = true;
                 }
                 if (m_p < m_bytes.size()) {
-                    byte = m_bytes[m_p];
+                    ++m_p;
                 }
+            } else if (m_p > 0) {
+                --m_p;
+                byte = m_bytes[m_p];
+                real = true;
             }
             m_bits |= byte << static_cast<unsigned>(m_bit_pos);
+            if (real) {
+                m_avail += 8;
+            }
             m_bit_pos -= 8;
         }
     }
@@ -260,6 +276,7 @@ private:
         const uint32_t value = m_bits >> (32u - width);
         m_bits <<= width;
         m_bit_pos += static_cast<int>(width);
+        m_avail -= static_cast<int>(width);
         return value;
     }
 
@@ -268,6 +285,7 @@ private:
     size_t m_p = 0;
     uint32_t m_bits = 0;
     int m_bit_pos = 24;
+    int m_avail = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -492,6 +510,13 @@ bool DecodeEntropyArrayAt(std::span<const uint8_t> payload, size_t byteStart,
         why = "backward frontier cannot decode";
         return false;
     }
+    // The three frontiers consume disjoint bits: forward stops at the midpoint,
+    // the middle stops at the backward frontier, and an empty frontier leaves
+    // its end equal to its start.  Overlap means the symbol layout is corrupt.
+    if (frontEnd > midBit || midEnd > backEnd + 1u) {
+        why = "entropy frontiers overlap";
+        return false;
+    }
     out.assign(count, 0);
     for (size_t i = 0; i < count; ++i) {
         const size_t slot = i % 3u;
@@ -663,86 +688,105 @@ GeneralFullResult DecodeChunkCore(std::span<const uint8_t> payload,
             }
         }
 
-        // ---- Lit array framing ------------------------------------------------
-        const size_t huffBegin = arrayStart + kLitHeaderSize;
-        if (litHuffSrcEnd <= huffBegin || litHuffSrcEnd > payload.size() ||
-            litSymbolCount == 0 || litSymbolCount > kMaxOutput) {
-            return Pending("lit-framing", section.endBit,
-                           "inconsistent Lit source range or symbol count");
+        // A table with a single used symbol repeats that byte for the whole
+        // array and carries no Huffman payload of its own, so the midpoint
+        // field and the frontier walk do not apply.
+        size_t usedLiterals = 0;
+        uint8_t onlyLiteral = 0;
+        for (size_t i = 0; i < stage.codeLengths.size(); ++i) {
+            if (stage.codeLengths[i] != 0) {
+                ++usedLiterals;
+                onlyLiteral = static_cast<uint8_t>(i);
+            }
         }
-        const uint8_t litType =
-            static_cast<uint8_t>((payload[arrayStart] >> 4u) & 7u);
-        if (litType != kLitEntropyType || (payload[arrayStart] & 0x80u) != 0) {
-            return Pending("lit-framing", arrayStart * 8,
-                           "Lit is not a long-form type-2 Huffman array");
-        }
-        // The code-length section ends on a byte boundary; the two midpoint bytes
-        // follow.  Their value offsets the middle frontier from the front one.
-        if (section.endBit < huffBegin * 8u) {
-            return Pending("lit-framing", section.endBit,
-                           "code-length section ends before the Huffman source");
-        }
-        const size_t relEnd = section.endBit - huffBegin * 8u;
-        const size_t midFieldByte = (relEnd + 7u) / 8u;
-        const size_t midFieldPos = huffBegin + midFieldByte;
-        const size_t frontBit = (midFieldByte + kMidpointBytes) * 8u;
-        if (midFieldPos + kMidpointBytes > litHuffSrcEnd) {
-            return Pending("lit-midpoint", static_cast<size_t>(midFieldPos) * 8,
-                           "midpoint field lies outside the Huffman source");
-        }
-        const size_t midpoint = ReadLe16(payload, midFieldPos); // byte offset
-        const size_t midBit = frontBit + midpoint * 8u;
-        const auto window = payload.subspan(
-            static_cast<std::ptrdiff_t>(huffBegin),
-            static_cast<std::ptrdiff_t>(litHuffSrcEnd - huffBegin));
-        const size_t totalBits = window.size() * 8u;
-        if (frontBit > totalBits || midBit > totalBits || totalBits == 0) {
-            return Pending("lit-midpoint", section.endBit,
-                           "frontier start lies outside the Huffman window");
-        }
+        if (usedLiterals == 1) {
+            stage.literals.assign(litSymbolCount, onlyLiteral);
+            stage.litCount = litSymbolCount;
+            stage.frontBits = 0;
+            stage.midBits = 0;
+            stage.backBits = 0;
+        } else {
+            // ---- Lit array framing ------------------------------------------------
+            const size_t huffBegin = arrayStart + kLitHeaderSize;
+            if (litHuffSrcEnd <= huffBegin || litHuffSrcEnd > payload.size() ||
+                litSymbolCount == 0 || litSymbolCount > kMaxOutput) {
+                return Pending("lit-framing", section.endBit,
+                               "inconsistent Lit source range or symbol count");
+            }
+            const uint8_t litType =
+                static_cast<uint8_t>((payload[arrayStart] >> 4u) & 7u);
+            if (litType != kLitEntropyType || (payload[arrayStart] & 0x80u) != 0) {
+                return Pending("lit-framing", arrayStart * 8,
+                               "Lit is not a long-form type-2 Huffman array");
+            }
+            // The code-length section ends on a byte boundary; the two midpoint bytes
+            // follow.  Their value offsets the middle frontier from the front one.
+            if (section.endBit < huffBegin * 8u) {
+                return Pending("lit-framing", section.endBit,
+                               "code-length section ends before the Huffman source");
+            }
+            const size_t relEnd = section.endBit - huffBegin * 8u;
+            const size_t midFieldByte = (relEnd + 7u) / 8u;
+            const size_t midFieldPos = huffBegin + midFieldByte;
+            const size_t frontBit = (midFieldByte + kMidpointBytes) * 8u;
+            if (midFieldPos + kMidpointBytes > litHuffSrcEnd) {
+                return Pending("lit-midpoint", static_cast<size_t>(midFieldPos) * 8,
+                               "midpoint field lies outside the Huffman source");
+            }
+            const size_t midpoint = ReadLe16(payload, midFieldPos); // byte offset
+            const size_t midBit = frontBit + midpoint * 8u;
+            const auto window = payload.subspan(
+                static_cast<std::ptrdiff_t>(huffBegin),
+                static_cast<std::ptrdiff_t>(litHuffSrcEnd - huffBegin));
+            const size_t totalBits = window.size() * 8u;
+            if (frontBit > totalBits || midBit > totalBits || totalBits == 0) {
+                return Pending("lit-midpoint", section.endBit,
+                               "frontier start lies outside the Huffman window");
+            }
 
-        // ---- stage 2: LUT and three independently walked Lit frontiers --------
-        CanonicalLUT lut;
-        if (!BuildCanonicalLUT(stage.codeLengths, lut)) {
-            return Pending("lit-lut", section.endBit,
-                           "parsed lengths do not form a canonical LUT");
-        }
-        const size_t frontCount = (litSymbolCount + 2u) / 3u;
-        const size_t backCount = (litSymbolCount + 1u) / 3u;
-        const size_t midCount = litSymbolCount / 3u;
+            // ---- stage 2: LUT and three independently walked Lit frontiers --------
+            CanonicalLUT lut;
+            if (!BuildCanonicalLUT(stage.codeLengths, lut)) {
+                return Pending("lit-lut", section.endBit,
+                               "parsed lengths do not form a canonical LUT");
+            }
+            const size_t frontCount = (litSymbolCount + 2u) / 3u;
+            const size_t backCount = (litSymbolCount + 1u) / 3u;
+            const size_t midCount = litSymbolCount / 3u;
 
-        std::vector<uint8_t> front, middle, back;
-        size_t frontEnd = 0, midEnd = 0, backEnd = 0;
-        if (!Walk(LitCursor(window, frontBit, false), frontCount, lut, front,
-                  frontEnd)) {
-            return Pending("lit-front", frontEnd,
-                           "forward Lit frontier cannot decode");
+            std::vector<uint8_t> front, middle, back;
+            size_t frontEnd = 0, midEnd = 0, backEnd = 0;
+            if (!Walk(LitCursor(window, frontBit, false), frontCount, lut, front,
+                      frontEnd)) {
+                return Pending("lit-front", frontEnd,
+                               "forward Lit frontier cannot decode");
+            }
+            if (!Walk(LitCursor(window, midBit, false), midCount, lut, middle,
+                      midEnd)) {
+                return Pending("lit-mid", midEnd,
+                               "midpoint Lit frontier cannot decode");
+            }
+            if (!Walk(LitCursor(window, totalBits - 1u, true), backCount, lut, back,
+                      backEnd)) {
+                return Pending("lit-back", litHuffSrcEnd * 8u - backEnd,
+                               "backward Lit frontier cannot decode");
+            }
+            if (frontEnd > midBit || midEnd > backEnd + 1u) {
+                return Pending("lit-front", frontEnd, "Lit frontiers overlap");
+            }
+            stage.frontBits = frontEnd - frontBit;
+            stage.midBits = midEnd - midBit;
+            stage.backBits = (totalBits - 1u) - backEnd;
+            stage.literals.assign(litSymbolCount, 0);
+            for (size_t i = 0; i < litSymbolCount; ++i) {
+                const size_t slot = i % 3u;
+                const size_t ordinal = i / 3u;
+                stage.literals[i] = slot == 0   ? front[ordinal]
+                                    : slot == 1 ? back[ordinal]
+                                                : middle[ordinal];
+            }
+            stage.litCount = litCount;
         }
-        if (!Walk(LitCursor(window, midBit, false), midCount, lut, middle,
-                  midEnd)) {
-            return Pending("lit-mid", midEnd,
-                           "midpoint Lit frontier cannot decode");
-        }
-        if (!Walk(LitCursor(window, totalBits - 1u, true), backCount, lut, back,
-                  backEnd)) {
-            return Pending("lit-back", litHuffSrcEnd * 8u - backEnd,
-                           "backward Lit frontier cannot decode");
-        }
-        if (frontEnd > midBit || midEnd > backEnd + 1u) {
-            return Pending("lit-front", frontEnd, "Lit frontiers overlap");
-        }
-        stage.frontBits = frontEnd - frontBit;
-        stage.midBits = midEnd - midBit;
-        stage.backBits = (totalBits - 1u) - backEnd;
-        stage.literals.assign(litSymbolCount, 0);
-        for (size_t i = 0; i < litSymbolCount; ++i) {
-            const size_t slot = i % 3u;
-            const size_t ordinal = i / 3u;
-            stage.literals[i] = slot == 0   ? front[ordinal]
-                                : slot == 1 ? back[ordinal]
-                                            : middle[ordinal];
-        }
-        stage.litCount = litCount;
 
         // ---- stage 3: stored Cmd / Offs / Len and trailing region -------------
     }
@@ -842,6 +886,8 @@ GeneralFullResult DecodeChunkCore(std::span<const uint8_t> payload,
                                      arrays.trailing.size(), true);
     TrailingDistanceReader fromBack(arrays.trailing, arrays.trailing.size(),
                                     0, false);
+    const uint64_t trailingBits =
+        static_cast<uint64_t>(arrays.trailing.size()) * 8u;
     std::vector<int32_t> offsets;
     offsets.reserve(arrays.offs.size());
     for (size_t i = 0; i < arrays.offs.size(); ++i) {
@@ -851,6 +897,12 @@ GeneralFullResult DecodeChunkCore(std::span<const uint8_t> payload,
         if (!reader.Read(arrays.offs[i], distance)) {
             return Pending("trailing", arrayCursor * 8u,
                            "long-form packed distance is out of scope");
+        }
+        // Both readers draw from one shared window; their combined consumption
+        // must stay inside the bytes the trailing region actually holds.
+        if (fromFront.BitsRead() + fromBack.BitsRead() > trailingBits) {
+            return Pending("trailing", arrayCursor * 8u,
+                           "trailing distances consume more bits than the region holds");
         }
         offsets.push_back(distance);
     }
@@ -1053,37 +1105,42 @@ GeneralFullResult DecodeFullBlockGeneral(std::span<const uint8_t> payload,
         size_t secondClStart = 0;
         size_t secondHuffEnd = 0;
         size_t secondCount = 0;
-        if (!secondStoredVerbatim) {
-        ExcessRegion chunk1Excess;
-        try {
-            chunk1Excess = ReadExcessRegion(chunk1, restart1);
-        } catch (const PkgException& error) {
-            return Pending("framing", combined.size() * 8u, error.what());
-        }
-        litHeaderAt = chunk1Excess.header;
-        if (chunk1.size() <= litHeaderAt + kLitHeaderSize) {
-            return Pending("framing", combined.size() * 8u,
-                           "second chunk is too short for an array header");
-        }
-        const uint8_t firstByte = chunk1[litHeaderAt];
-        if ((firstByte & 0x80u) == 0 && ((firstByte >> 4u) & 7u) == kLitEntropyType) {
-            const uint32_t bits = (static_cast<uint32_t>(chunk1[litHeaderAt + 1u]) << 24u) |
-                                  (static_cast<uint32_t>(chunk1[litHeaderAt + 2u]) << 16u) |
-                                  (static_cast<uint32_t>(chunk1[litHeaderAt + 3u]) << 8u) |
-                                  static_cast<uint32_t>(chunk1[litHeaderAt + 4u]);
-            const size_t srcSize = static_cast<size_t>(bits & 0x3ffffu);
-            const size_t count =
-                static_cast<size_t>(((bits >> 18u) |
-                                     (static_cast<uint32_t>(firstByte) << 14u)) & 0x3ffffu) + 1u;
-            if (srcSize < 2u || litHeaderAt + kLitHeaderSize + srcSize > chunk1.size() ||
-                count == 0 || count > kChunkFrameMaxOutput) {
-                return Pending("lit-framing", combined.size() * 8u,
-                               "second chunk Lit source/symbol sizes are inconsistent");
+        if (!secondStoredVerbatim && (chunk1Flags & 0x02u) != 0) {
+            ExcessRegion chunk1Excess;
+            try {
+                chunk1Excess = ReadExcessRegion(chunk1, restart1);
+            } catch (const PkgException& error) {
+                return Pending("framing", combined.size() * 8u, error.what());
             }
-            secondClStart = (litHeaderAt + kLitHeaderSize) * 8u;
-            secondHuffEnd = litHeaderAt + kLitHeaderSize + srcSize;
-            secondCount = count;
-        }
+            litHeaderAt = chunk1Excess.header;
+            if (chunk1.size() <= litHeaderAt + kLitHeaderSize) {
+                return Pending("framing", combined.size() * 8u,
+                               "second chunk is too short for an array header");
+            }
+            const uint8_t firstByte = chunk1[litHeaderAt];
+            if ((firstByte & 0x80u) == 0 &&
+                ((firstByte >> 4u) & 7u) == kLitEntropyType) {
+                const uint32_t bits =
+                    (static_cast<uint32_t>(chunk1[litHeaderAt + 1u]) << 24u) |
+                    (static_cast<uint32_t>(chunk1[litHeaderAt + 2u]) << 16u) |
+                    (static_cast<uint32_t>(chunk1[litHeaderAt + 3u]) << 8u) |
+                    static_cast<uint32_t>(chunk1[litHeaderAt + 4u]);
+                const size_t srcSize = static_cast<size_t>(bits & 0x3ffffu);
+                const size_t count =
+                    static_cast<size_t>(((bits >> 18u) |
+                                         (static_cast<uint32_t>(firstByte) << 14u)) &
+                                        0x3ffffu) +
+                    1u;
+                if (srcSize < 2u ||
+                    litHeaderAt + kLitHeaderSize + srcSize > chunk1.size() || count == 0 ||
+                    count > kChunkFrameMaxOutput) {
+                    return Pending("lit-framing", combined.size() * 8u,
+                                   "second chunk Lit source/symbol sizes are inconsistent");
+                }
+                secondClStart = (litHeaderAt + kLitHeaderSize) * 8u;
+                secondHuffEnd = litHeaderAt + kLitHeaderSize + srcSize;
+                secondCount = count;
+            }
         }
         GeneralFullResult second = DecodeChunkCore(
             chunk1, static_cast<uint32_t>(chunk1Dst), 0, chunk1Flags,
