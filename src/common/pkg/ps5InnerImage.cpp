@@ -246,12 +246,10 @@ std::vector<Ps5InnerImage::UBlock> Ps5InnerImage::WalkBlocks(
 
 void Ps5InnerImage::AppendSparse(const Ps5Naps& layout, int64_t mount, int64_t& uncompressed,
                                  std::vector<UBlock>& output) {
-	while (uncompressed < mount) {
-		const std::optional<NapsFileOffset> entry = layout.FirstAtOrAfter(uncompressed);
-		if (!entry || entry->kind != Ps5Naps::KindMount ||
-		    entry->uncompressedOffset != static_cast<uint64_t>(uncompressed)) {
-			return;
-		}
+	// A mount-kind entry marks the start of a sparse region that runs until the
+	// next file-offset entry. Emit one sparse block at a time while the cursor
+	// stays inside that region, even when no entry repeats at each block start.
+	while (uncompressed < mount && layout.IsSparseAt(uncompressed)) {
 		const int64_t end = layout.NextBoundary(uncompressed, mount);
 		const int64_t length = std::min<int64_t>(Ps5Naps::UblockSize, end - uncompressed);
 		if (length <= 0) {

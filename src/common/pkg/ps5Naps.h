@@ -86,6 +86,9 @@ public:
 	[[nodiscard]] int64_t NextBoundary(int64_t current, int64_t mount) const;
 	// The first entry at or after `offset`, in table order among equal offsets.
 	[[nodiscard]] std::optional<NapsFileOffset> FirstAtOrAfter(int64_t offset) const;
+	// True when `offset` lies inside a mount-kind (sparse) region: an entry at
+	// `offset` is a mount marker, or the entry covering it is one.
+	[[nodiscard]] bool IsSparseAt(int64_t offset) const;
 
 	[[nodiscard]] const NapsCounts& Counts() const noexcept { return m_counts; }
 	[[nodiscard]] const std::vector<NapsFileOffset>& FileOffsets() const noexcept {

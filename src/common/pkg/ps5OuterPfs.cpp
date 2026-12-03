@@ -111,9 +111,15 @@ void Ps5OuterFile::ReadExactAt(void* data, uint64_t size, int64_t offset) const 
 		if (index < 0 || index >= static_cast<int64_t>(m_blocks.size())) {
 			PkgFail(PkgError::Corrupt, "Outer file block index is out of range.");
 		}
-		// Coalesce a run of consecutive blocks into one read.
+		// Coalesce a run of consecutive blocks into one read. Stop scanning as
+		// soon as the run covers the rest of this request: on a long contiguous
+		// file the old scan restarted at every block and made reads quadratic.
+		const uint64_t remaining = size - done;
 		int64_t run = 1;
 		while (index + run < static_cast<int64_t>(m_blocks.size()) &&
+		       static_cast<uint64_t>(run) * static_cast<uint64_t>(m_blockSize) -
+		               static_cast<uint64_t>(within) <
+		           remaining &&
 		       m_blocks[static_cast<size_t>(index + run)] ==
 		           m_blocks[static_cast<size_t>(index)] + run) {
 			++run;
@@ -353,19 +359,7 @@ Ps5OuterFile Ps5OuterPfs::OpenFile(uint32_t inodeIndex) const {
 				blocks.push_back(pointer);
 			} else {
 				// Recurse one level down; depth is bounded (<=3) so stack use is small.
-				std::vector<uint8_t> inner =
-				    m_source->ReadBytes(BlockOffset(m_base, pointer, blockSize),
-				                        static_cast<uint64_t>(blockSize));
-				for (int64_t j = 0;
-				     j < perBlock && static_cast<int64_t>(blocks.size()) < count; ++j) {
-					int64_t sub = m_layout.Pointer(inner, static_cast<int>(j));
-					if (depth == 1) {
-						blocks.push_back(sub);
-					} else {
-						PkgFail(PkgError::Corrupt,
-						         "Unsupported outer PFS indirection depth.");
-					}
-				}
+				walk(pointer, depth - 1);
 			}
 		}
 	};

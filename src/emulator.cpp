@@ -190,16 +190,23 @@ void Run(const RunOptions& options) {
 		if (!Common::File::IsFileExisting(options.update_pkg)) {
 			EXIT(" --update package not found\n");
 		}
-		// A base and an update must belong to the same title.  The check uses the
-		// non-throwing metadata helper so the emulator entry point keeps building
-		// without C++ exceptions.
+		// A base and an update must belong to the same title. Both titles must
+		// be readable: failing open here would mount an update over an unrelated
+		// base. A .zar base resolves its title from sce_sys/param.json inside
+		// the archive, as a PKG does from its own param.json.
 		{
 			std::string base_title;
 			std::string update_title;
 			const auto base_path = Common::GetArchiveHostPath(options.app0_dir);
-			if (Common::Pkg::Ps5Package::TryReadTitleId(base_path, base_title) &&
-			    Common::Pkg::Ps5Package::TryReadTitleId(options.update_pkg, update_title) &&
-			    !Common::Pkg::Ps5Package::TitleIdsMatch(base_title, update_title)) {
+			if (!Common::Pkg::Ps5Package::TryReadTitleId(base_path, base_title) ||
+			    base_title.empty()) {
+				EXIT(" --update: cannot read the base package title\n");
+			}
+			if (!Common::Pkg::Ps5Package::TryReadTitleId(options.update_pkg, update_title) ||
+			    update_title.empty()) {
+				EXIT(" --update: cannot read the update package title\n");
+			}
+			if (!Common::Pkg::Ps5Package::TitleIdsMatch(base_title, update_title)) {
 				EXIT(" --update is not compatible with --game: title '%s' does not match '%s'\n",
 				     update_title.c_str(), base_title.c_str());
 			}
@@ -214,9 +221,6 @@ void Run(const RunOptions& options) {
 		if (!update_reader) {
 			EXIT(" update package cannot be mounted (unsupported or corrupt; see log)\n");
 		}
-		// TODO: validate title/content association here once PS5 update metadata
-		// semantics are confirmed against real fixtures. Mismatches must be
-		// rejected, never silently mounted.
 		auto overlay = Common::Pkg::OverlayArchiveReader::FromReaders(
 		    std::move(identity), {update_reader, base_reader});
 		if (!overlay) {

@@ -216,4 +216,20 @@ std::optional<NapsFileOffset> Ps5Naps::FirstAtOrAfter(int64_t offset) const {
 	return *it;
 }
 
+bool Ps5Naps::IsSparseAt(int64_t offset) const {
+	const uint64_t value = static_cast<uint64_t>(offset);
+	auto it = std::lower_bound(m_fileOffsets.begin(), m_fileOffsets.end(), value,
+	                           [](const NapsFileOffset& lhs, uint64_t rhs) {
+		                           return lhs.uncompressedOffset < rhs;
+	                           });
+	if (it != m_fileOffsets.end() && it->uncompressedOffset == value) {
+		return it->kind == KindMount;
+	}
+	if (it == m_fileOffsets.begin()) {
+		return false;
+	}
+	--it;
+	return it->kind == KindMount;
+}
+
 } // namespace Common::Pkg
