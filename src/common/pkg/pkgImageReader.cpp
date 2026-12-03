@@ -273,27 +273,33 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 			position += static_cast<int64_t>(length);
 		}
 
-		bool sequential = false;
-		{
-			std::lock_guard lock(m_readAheadMutex);
-			auto it = m_cursors.find(id);
-			sequential = it != m_cursors.end() &&
-			             it->second == static_cast<uint64_t>(begin);
-			m_cursors[id] = static_cast<uint64_t>(end);
-		}
-		if (sequential && position < fileEnd) {
-			// Two blocks past the current position are enough to hide the decode
-			// latency of the next read without speculating far into the file.
-			constexpr int kReadAheadBlocks = 2;
-			int scheduled = 0;
-			int64_t ahead = position;
-			while (scheduled < kReadAheadBlocks && ahead < fileEnd) {
-				const size_t index = m_image->FindBlock(ahead);
-				Prefetch(index);
-				ahead = m_image->GetBlock(index).logical +
-				        m_image->GetBlock(index).uncompressed;
-				++scheduled;
+		// Read-ahead is speculative: a failure while scheduling or starting a
+		// prefetch must not turn a demand read that already succeeded into an
+		// error. The block is decoded again on demand if it is ever requested.
+		try {
+			bool sequential = false;
+			{
+				std::lock_guard lock(m_readAheadMutex);
+				auto it = m_cursors.find(id);
+				sequential = it != m_cursors.end() &&
+				             it->second == static_cast<uint64_t>(begin);
+				m_cursors[id] = static_cast<uint64_t>(end);
 			}
+			if (sequential && position < fileEnd) {
+				// Two blocks past the current position are enough to hide the decode
+				// latency of the next read without speculating far into the file.
+				constexpr int kReadAheadBlocks = 2;
+				int scheduled = 0;
+				int64_t ahead = position;
+				while (scheduled < kReadAheadBlocks && ahead < fileEnd) {
+					const size_t index = m_image->FindBlock(ahead);
+					Prefetch(index);
+					ahead = m_image->GetBlock(index).logical +
+					        m_image->GetBlock(index).uncompressed;
+					++scheduled;
+				}
+			}
+		} catch (const std::exception&) {
 		}
 	} catch (const PkgException& e) {
 		SetError(e.what());

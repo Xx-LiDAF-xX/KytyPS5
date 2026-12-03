@@ -48,8 +48,7 @@ void PkgBlockCache::DecodeLimiter::Release() {
 }
 
 void PkgBlockCache::TouchLocked(Entry& entry, const PkgBlockKey& key) {
-	m_lru.erase(entry.lru);
-	m_lru.push_front(key);
+	m_lru.splice(m_lru.begin(), m_lru, entry.lru);
 	entry.lru = m_lru.begin();
 }
 
@@ -62,7 +61,15 @@ void PkgBlockCache::InsertLocked(const PkgBlockKey& key, Block data) {
 		return;
 	}
 	it->second.data = std::move(data);
-	m_lru.push_front(key);
+	try {
+		m_lru.push_front(key);
+	} catch (...) {
+		// The new entry has no LRU node yet; remove it so a later hit cannot
+		// touch an invalid iterator, then let the caller's fallback serve the
+		// decoded block without caching it.
+		m_cache.erase(it);
+		throw;
+	}
 	it->second.lru = m_lru.begin();
 	m_cacheBytes += it->second.data->size();
 

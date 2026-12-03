@@ -110,11 +110,22 @@ void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const
 		uint64_t position = static_cast<uint64_t>(offset) + done;
 		overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
 		overlapped.OffsetHigh = static_cast<DWORD>((position >> 32) & 0xFFFFFFFFu);
+		overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (overlapped.hEvent == nullptr) {
+			throw PkgException(PkgError::Io, "PKG overlapped read event creation failed.");
+		}
 		DWORD got = 0;
 		BOOL ok = ReadFile(m_handle->handle, out + done, static_cast<DWORD>(size - done), &got,
 		                   &overlapped);
+		DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+		if (!ok && err == ERROR_IO_PENDING) {
+			// The read is still active. Wait for this operation and take the
+			// completed byte count from it before the OVERLAPPED is released.
+			ok = GetOverlappedResult(m_handle->handle, &overlapped, &got, TRUE);
+			err = ok ? ERROR_SUCCESS : GetLastError();
+		}
+		CloseHandle(overlapped.hEvent);
 		if (!ok) {
-			DWORD err = GetLastError();
 			if (err == ERROR_HANDLE_EOF) {
 				break;
 			}
