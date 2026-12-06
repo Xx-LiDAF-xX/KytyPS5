@@ -64,6 +64,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("rVOmPz2RBlg", AgcAcbSetWorkloadsActive);
 	LIB_FUNC("opR1JeJZCBU", AgcAcbSetWorkloadComplete);
 	LIB_FUNC("da1Sm8-QDoU", AgcAcbAtomicMemGetSize);
+	LIB_FUNC("hcIxS8pmXF4", AgcAcbAtomicGdsGetSize);
 	LIB_FUNC("cFazmnXpJOE", AgcAcbEventWrite);
 	LIB_FUNC("Y-5vneiBtzk", AgcAcbEventWriteGetSize);
 	LIB_FUNC("KT-hTp-Ch14", AgcAcbAcquireMem);
@@ -76,7 +77,8 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("0ZOG0jc9nRg", AgcAcbRewindGetSize);
 	LIB_FUNC("htn36gPnBk4", AgcAcbWaitRegMem);
 	LIB_FUNC("q4VuU-QsLOE", AgcAcbMemSemaphore);
-	LIB_FUNC("G0jrLdvEqDw", AgcDcbMemSemaphore);
+	LIB_FUNC("szG7hz2yEhA", AgcAcbPrimeUtcl2);
+	LIB_FUNC("eCjKaqeeQ5s", AgcAcbPrimeUtcl2GetSize);
 	LIB_FUNC("idlaArvdXEs", AgcAcbWaitOnAddressGetSize);
 	LIB_FUNC("-RnpfpxIhec", AgcAcbDmaData);
 	LIB_FUNC("M0ttm8h7SKA", AgcAcbDmaDataGetSize);
@@ -139,6 +141,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("-vnlTPPXPrw", AgcDcbAcquireMemGetSize);
 	LIB_FUNC("W0WEyog0f74", AgcAcquireMemSetEngine);
 	LIB_FUNC("oz6zQq1JwCE", AgcDcbAtomicMemGetSize);
+	LIB_FUNC("1tB0xkLNjcw", AgcDcbAtomicGdsGetSize);
 	LIB_FUNC("1rZSWUv1IRc", AgcDcbCopyData);
 	LIB_FUNC("b5u0Jzm8TF8", AgcDcbCopyDataGetSize);
 	LIB_FUNC("WmAc2MEj6Io", AgcDcbDmaData);
@@ -162,11 +165,14 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("vuSXe69VILM", AgcDcbGetLodStats);
 	LIB_FUNC("rUuVjyR+Rd4", AgcDcbGetLodStatsGetSize);
 	LIB_FUNC("VmW0Tdpy420", AgcDcbWaitRegMem);
+	LIB_FUNC("G0jrLdvEqDw", AgcDcbMemSemaphore);
 	LIB_FUNC("43WJ08sSugE", AgcDcbWaitOnAddressGetSize);
 	LIB_FUNC("+kSrjIVxKFE", AgcDcbPushMarker);
 	LIB_FUNC("H7uZqCoNuWk", AgcDcbPopMarker);
 	LIB_FUNC("u2T2DiA5hRI", AgcDcbStallCommandBufferParser);
 	LIB_FUNC("+u6dKSLWM2o", AgcDcbStallCommandBufferParserGetSize);
+	LIB_FUNC("jt3pl7EN17o", AgcDcbPrimeUtcl2);
+	LIB_FUNC("KjPeVduz6jU", AgcDcbPrimeUtcl2GetSize);
 	LIB_FUNC("3KDcnM3lrcU", AgcWaitRegMemPatchAddress);
 	LIB_FUNC("7nOoijNPvEU", AgcWaitRegMemPatchReference);
 	LIB_FUNC("n485EBnIWmk", AgcWaitRegMemPatchCompareFunction);
