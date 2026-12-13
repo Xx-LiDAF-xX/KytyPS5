@@ -65,9 +65,28 @@ struct JsonValue {
 	uint32_t type;
 };
 
+struct JsonObjectPair {
+	JsonString key;
+	uint64_t   reserved;
+	JsonValue  value;
+};
+
+struct JsonObjectIteratorState {
+	const std::map<std::string, JsonValue*>* map;
+	std::map<std::string, JsonValue*>::const_iterator it;
+	JsonObjectPair pair;
+	std::string    key_storage;
+};
+
+struct JsonObjectIterator {
+	JsonObjectIteratorState* state;
+};
+
 static_assert(sizeof(JsonArray) == 8);
 static_assert(sizeof(JsonArrayIterator) == 8);
+static_assert(sizeof(JsonObjectIterator) == 8);
 static_assert(sizeof(JsonValue) == 32 && offsetof(JsonValue, type) == 28);
+static_assert(offsetof(JsonObjectPair, key) == 0 && offsetof(JsonObjectPair, value) == 16);
 
 struct JsonInitParameter2 {
 	void*    allocator;
@@ -568,6 +587,17 @@ static JsonValue* KYTY_SYSV_ABI JsonValueIntCtor(JsonValue* self, int64_t value)
 	return self;
 }
 
+static JsonValue* KYTY_SYSV_ABI JsonValueUIntCtor(JsonValue* self, uint64_t value) {
+	PRINT_NAME();
+
+	JsonValueInit(self);
+	if (self != nullptr) {
+		self->type     = JsonValueTypeUInteger;
+		self->uinteger = value;
+	}
+	return self;
+}
+
 static JsonValue* KYTY_SYSV_ABI JsonValueDoubleCtor(JsonValue* self, double value) {
 	PRINT_NAME();
 
@@ -698,6 +728,33 @@ static void KYTY_SYSV_ABI JsonValueSetString(JsonValue* self, const JsonString* 
 		self->type   = JsonValueTypeString;
 		self->string = JsonStringNew(*JsonStringImpl(value));
 	}
+}
+
+static void KYTY_SYSV_ABI JsonValueSetCString(JsonValue* self, const char* value) {
+	PRINT_NAME();
+
+	JsonValueClear(self);
+	if (self != nullptr) {
+		self->type   = JsonValueTypeString;
+		self->string = JsonStringNew(value != nullptr ? value : "");
+	}
+}
+
+static void KYTY_SYSV_ABI JsonValueSetArray(JsonValue* self, const JsonArray* value) {
+	PRINT_NAME();
+
+	if (self != nullptr) {
+		auto* array = new JsonArray {JsonArrayCopy(value, self)};
+		JsonValueClear(self);
+		self->type  = JsonValueTypeArray;
+		self->array = array;
+	}
+}
+
+static void KYTY_SYSV_ABI JsonValueSetValue(JsonValue* self, const JsonValue* value) {
+	PRINT_NAME();
+
+	JsonValueCopy(self, value);
 }
 
 static void KYTY_SYSV_ABI JsonValueSetType(JsonValue* self, uint32_t type) {
@@ -856,6 +913,15 @@ static JsonString* KYTY_SYSV_ABI JsonStringCStringCtor(JsonString* self, const c
 	return self;
 }
 
+static JsonString* KYTY_SYSV_ABI JsonStringCopyCtor(JsonString* self, const JsonString* src) {
+	PRINT_NAME();
+
+	if (self != nullptr) {
+		self->impl = new std::string(*JsonStringImpl(src));
+	}
+	return self;
+}
+
 static void KYTY_SYSV_ABI JsonStringDtor(JsonString* self) {
 	PRINT_NAME();
 
@@ -885,6 +951,18 @@ static size_t KYTY_SYSV_ABI JsonStringLength(const JsonString* self) {
 	PRINT_NAME();
 
 	return JsonStringImpl(self)->length();
+}
+
+static bool KYTY_SYSV_ABI JsonStringEmpty(const JsonString* self) {
+	PRINT_NAME();
+
+	return JsonStringImpl(self)->empty();
+}
+
+static bool KYTY_SYSV_ABI JsonStringEqualsCString(const JsonString* self, const char* rhs) {
+	PRINT_NAME();
+
+	return *JsonStringImpl(self) == (rhs != nullptr ? rhs : "");
 }
 
 static JsonArray* KYTY_SYSV_ABI JsonArrayCtor(JsonArray* self) {
@@ -925,6 +1003,12 @@ static size_t KYTY_SYSV_ABI JsonArraySize(const JsonArray* self) {
 	PRINT_NAME();
 
 	return JsonArrayImpl(self)->size();
+}
+
+static bool KYTY_SYSV_ABI JsonArrayEmpty(const JsonArray* self) {
+	PRINT_NAME();
+
+	return JsonArrayImpl(self)->empty();
 }
 
 // The non-trivial guest iterator is returned through an explicit result pointer.
@@ -1022,6 +1106,75 @@ static void KYTY_SYSV_ABI JsonObjectClear(JsonObject* self) {
 			JsonValueDelete(item.second);
 		}
 		impl->clear();
+	}
+}
+
+static void JsonObjectIteratorSyncPair(JsonObjectIteratorState* state) {
+	if (state == nullptr || state->map == nullptr || state->it == state->map->end()) {
+		return;
+	}
+	state->key_storage      = state->it->first;
+	state->pair.key.impl    = &state->key_storage;
+	state->pair.reserved    = 0;
+	if (state->it->second != nullptr) {
+		state->pair.value = *state->it->second;
+	} else {
+		JsonValueInit(&state->pair.value);
+	}
+}
+
+static JsonObjectIterator* KYTY_SYSV_ABI JsonObjectBegin(JsonObjectIterator* result,
+                                                         const JsonObject*   self) {
+	PRINT_NAME();
+	const auto* impl = JsonObjectImpl(self);
+	auto*       st   = new JsonObjectIteratorState {impl, impl->begin(), {}, {}};
+	JsonObjectIteratorSyncPair(st);
+	result->state = st;
+	return result;
+}
+
+static JsonObjectIterator* KYTY_SYSV_ABI JsonObjectEnd(JsonObjectIterator* result,
+                                                       const JsonObject*   self) {
+	PRINT_NAME();
+	const auto* impl = JsonObjectImpl(self);
+	result->state    = new JsonObjectIteratorState {impl, impl->end(), {}, {}};
+	return result;
+}
+
+static bool KYTY_SYSV_ABI JsonObjectIteratorNotEqual(const JsonObjectIterator* self,
+                                                     const JsonObjectIterator* other) {
+	PRINT_NAME();
+	if (self == nullptr || other == nullptr || self->state == nullptr || other->state == nullptr) {
+		return false;
+	}
+	return self->state->it != other->state->it;
+}
+
+static JsonObjectIterator* KYTY_SYSV_ABI JsonObjectIteratorIncrement(JsonObjectIterator* self) {
+	PRINT_NAME();
+	if (self != nullptr && self->state != nullptr && self->state->map != nullptr &&
+	    self->state->it != self->state->map->end()) {
+		++self->state->it;
+		JsonObjectIteratorSyncPair(self->state);
+	}
+	return self;
+}
+
+static const JsonObjectPair* KYTY_SYSV_ABI
+JsonObjectIteratorDereference(const JsonObjectIterator* self) {
+	PRINT_NAME();
+	if (self == nullptr || self->state == nullptr) {
+		static JsonObjectPair empty {};
+		return &empty;
+	}
+	return &self->state->pair;
+}
+
+static void KYTY_SYSV_ABI JsonObjectIteratorDtor(JsonObjectIterator* self) {
+	PRINT_NAME();
+	if (self != nullptr) {
+		delete self->state;
+		self->state = nullptr;
 	}
 }
 
@@ -1165,6 +1318,20 @@ LIB_DEFINE(InitNet_1_Json2) {
 	LIB_FUNC("+drDFyAS6u4", LibJson2::JsonInitializerSetGlobalNullAccessCallback);
 	LIB_FUNC("00oCq0RwSAY", LibJson2::JsonInitializerSetGlobalNullAccessCallback);
 	LIB_FUNC("FIjXN2TkuTs", LibJson2::JsonValueClearMethod);
+	LIB_FUNC("x4AUdbhpRB0", LibJson2::JsonValueUIntCtor);
+	LIB_FUNC("n6FC+l9DU70", LibJson2::JsonValueSetCString);
+	LIB_FUNC("195ad-jAsTU", LibJson2::JsonValueSetArray);
+	LIB_FUNC("XL8+BUqjB1w", LibJson2::JsonValueSetValue);
+	LIB_FUNC("0CAesfH963Q", LibJson2::JsonStringCopyCtor);
+	LIB_FUNC("wM4LO2iK3s8", LibJson2::JsonStringEmpty);
+	LIB_FUNC("VbFjEs--uiA", LibJson2::JsonStringEqualsCString);
+	LIB_FUNC("9uP25i6ipno", LibJson2::JsonArrayEmpty);
+	LIB_FUNC("xhAcaIwnrgk", LibJson2::JsonObjectBegin);
+	LIB_FUNC("ivMCitpSQNk", LibJson2::JsonObjectEnd);
+	LIB_FUNC("+isUKw4zud4", LibJson2::JsonObjectIteratorNotEqual);
+	LIB_FUNC("DlWmn2ZQuWY", LibJson2::JsonObjectIteratorIncrement);
+	LIB_FUNC("ZCd6IYoD3Bc", LibJson2::JsonObjectIteratorDereference);
+	LIB_FUNC("hoINmSMlYjI", LibJson2::JsonObjectIteratorDtor);
 }
 
 } // namespace LibJson2

@@ -1,4 +1,5 @@
 #include "common/abi.h"
+#include "common/archive.h"
 #include "common/assert.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -20,6 +21,8 @@
 #include <deque>
 #include <filesystem>
 #include <limits>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1014,33 +1017,43 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 	    static_cast<int64_t>(command.dmem_offset), AMM_PAGE_SIZE);
 }
 
-static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read);
+static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path,
+                               uint64_t file_offset, uint64_t destination, uint64_t size,
+                               uint64_t* bytes_read);
+
+static int ExecuteReadSlice(const CommandBufferState::ReadFileCommand& command, uint64_t progress,
+                            uint64_t slice_size, bool* slice_eof) {
+	std::filesystem::path host_path;
+	if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
+		LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", command.file_id);
+		return LibKernel::KERNEL_ERROR_ENOENT;
+	}
+
+	uint64_t bytes_read = 0;
+	auto     result     = ReadHostFileToGuest(command.file_id, host_path, command.file_offset + progress,
+	                                          command.destination + progress, slice_size, &bytes_read);
+	static std::atomic<uint32_t> s_logged_dlc_reads {0};
+	if (progress == 0 && host_path.filename() == "re_dlc_000.pak" &&
+	    s_logged_dlc_reads.fetch_add(1) < 32) {
+		LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64
+		     ", read=0x%016" PRIx64 ", result=0x%08" PRIx32 "\n",
+		     command.file_id, command.file_offset, command.size, bytes_read,
+		     static_cast<uint32_t>(result));
+	}
+	if (result != OK) {
+		LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32 ", path=%s\n",
+		     command.file_id, static_cast<uint32_t>(result), Common::PathToString(host_path).c_str());
+		return result;
+	}
+	if (slice_eof != nullptr) {
+		*slice_eof = (bytes_read < slice_size);
+	}
+	return OK;
+}
 
 static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	if (const auto* payload = std::get_if<CommandBufferState::ReadFileCommand>(&entry.data)) {
-		const auto& command = *payload;
-		std::filesystem::path host_path;
-		if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
-			LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", command.file_id);
-			return LibKernel::KERNEL_ERROR_ENOENT;
-		}
-
-		uint64_t bytes_read = 0;
-		auto     result = ReadHostFileToGuest(host_path, command.file_offset, command.destination,
-		                                      command.size, &bytes_read);
-		static std::atomic<uint32_t> s_logged_dlc_reads {0};
-		if (host_path.filename() == "re_dlc_000.pak" && s_logged_dlc_reads.fetch_add(1) < 32) {
-			LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64
-			     ", read=0x%016" PRIx64 ", result=0x%08" PRIx32 "\n",
-			     command.file_id, command.file_offset, command.size, bytes_read,
-			     static_cast<uint32_t>(result));
-		}
-		if (result != OK) {
-			LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32 ", path=%s\n",
-			     command.file_id, static_cast<uint32_t>(result), Common::PathToString(host_path).c_str());
-			return result;
-		}
+		return ExecuteReadSlice(*payload, 0, payload->size, nullptr);
 	} else if (const auto* payload =
 	               std::get_if<CommandBufferState::KernelEventCommand>(&entry.data)) {
 		const auto& command = *payload;
@@ -1085,9 +1098,10 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 
 struct Submission {
 	std::vector<CommandBufferState::Command> commands;
-	size_t                                   cursor = 0;
-	void*                                    result = nullptr;
-	uint32_t                                 id     = 0;
+	size_t                                   cursor        = 0;
+	uint64_t                                 read_progress = 0;
+	void*                                    result        = nullptr;
+	uint32_t                                 id            = 0;
 };
 
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
@@ -1161,10 +1175,34 @@ private:
 			int      result       = OK;
 			uint32_t error_offset = 0;
 			if (submission.cursor < submission.commands.size()) {
-				const auto& command = submission.commands[submission.cursor++];
-				result              = ExecuteCommand(command);
-				if (result != OK) {
-					error_offset = static_cast<uint32_t>(command.record_offset);
+				const auto& command = submission.commands[submission.cursor];
+				if (const auto* read_cmd =
+				        std::get_if<CommandBufferState::ReadFileCommand>(&command.data)) {
+					// Slice large transfers in 1 MiB chunks so higher-priority AMPR queues
+					// preempt background asset streams promptly even on slow USB/HDD storage.
+					constexpr uint64_t kPreemptSliceBytes = 1u << 20u;
+					const uint64_t     remaining =
+					    submission.read_progress < read_cmd->size
+					        ? read_cmd->size - submission.read_progress
+					        : 0;
+					const uint64_t slice     = std::min(remaining, kPreemptSliceBytes);
+					bool           slice_eof = false;
+					result = ExecuteReadSlice(*read_cmd, submission.read_progress, slice, &slice_eof);
+					if (result != OK) {
+						error_offset = static_cast<uint32_t>(command.record_offset);
+					} else {
+						submission.read_progress += slice;
+						if (slice_eof || submission.read_progress >= read_cmd->size) {
+							submission.read_progress = 0;
+							++submission.cursor;
+						}
+					}
+				} else {
+					++submission.cursor;
+					result = ExecuteCommand(command);
+					if (result != OK) {
+						error_offset = static_cast<uint32_t>(command.record_offset);
+					}
 				}
 			}
 			const bool complete = result != OK || submission.cursor == submission.commands.size();
@@ -1219,7 +1257,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	static CommandEngine apr_engine(7);
 	static CommandEngine amm_engine(3);
 	(amm ? amm_engine : apr_engine)
-	    .Submit(priority, {std::move(state.commands), 0, result, id});
+	    .Submit(priority, {std::move(state.commands), 0, 0, result, id});
 	return OK;
 }
 
@@ -1241,8 +1279,74 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 	return true;
 }
 
-static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+namespace {
+
+struct AprCachedFile {
+	std::shared_ptr<Common::File> file;
+	uint64_t                      size = 0;
+	bool                          immutable_size = false;
+	std::list<uint32_t>::iterator lru;
+};
+
+class AprFileHandleCache {
+public:
+	static AprFileHandleCache& Instance() {
+		static auto* cache = new AprFileHandleCache;
+		return *cache;
+	}
+
+	std::shared_ptr<Common::File> Acquire(uint32_t file_id, const std::filesystem::path& host_path,
+	                                      uint64_t* out_size) {
+		{
+			std::lock_guard lock(m_mutex);
+			const auto      it = m_entries.find(file_id);
+			if (it != m_entries.end()) {
+				m_lru.splice(m_lru.begin(), m_lru, it->second.lru);
+				it->second.lru = m_lru.begin();
+				*out_size = it->second.immutable_size ? it->second.size : it->second.file->Size();
+				return it->second.file;
+			}
+		}
+
+		auto file = std::make_shared<Common::File>();
+		if (!file->Open(host_path, Common::File::Mode::Read)) {
+			return nullptr;
+		}
+		const uint64_t file_size = file->Size();
+		const bool     immutable = Common::IsArchivePath(host_path);
+		*out_size                = file_size;
+
+		if (file_id != 0) {
+			std::lock_guard lock(m_mutex);
+			const auto      existing = m_entries.find(file_id);
+			if (existing != m_entries.end()) {
+				m_lru.splice(m_lru.begin(), m_lru, existing->second.lru);
+				existing->second.lru = m_lru.begin();
+				return existing->second.file;
+			}
+			constexpr size_t kMaxCachedFiles = 64;
+			while (m_entries.size() >= kMaxCachedFiles && !m_lru.empty()) {
+				const uint32_t victim = m_lru.back();
+				m_lru.pop_back();
+				m_entries.erase(victim);
+			}
+			m_lru.push_front(file_id);
+			m_entries.emplace(file_id, AprCachedFile {file, file_size, immutable, m_lru.begin()});
+		}
+		return file;
+	}
+
+private:
+	std::mutex                                  m_mutex;
+	std::list<uint32_t>                         m_lru;
+	std::unordered_map<uint32_t, AprCachedFile> m_entries;
+};
+
+} // namespace
+
+static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path,
+                               uint64_t file_offset, uint64_t destination, uint64_t size,
+                               uint64_t* bytes_read) {
 	if (bytes_read == nullptr) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
@@ -1255,29 +1359,24 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
 
-	Common::File file;
-	if (!file.Open(host_path, Common::File::Mode::Read)) {
+	uint64_t file_size = 0;
+	auto     file      = AprFileHandleCache::Instance().Acquire(file_id, host_path, &file_size);
+	if (!file) {
 		LOGF("\tAPR read missing host file: %s\n", Common::PathToString(host_path).c_str());
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
-	const auto file_size = file.Size();
 	if (file_offset >= file_size) {
-		file.Close();
 		return OK;
-	}
-	if (!file.Seek(file_offset)) {
-		file.Close();
-		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
 	const auto readable = std::min<uint64_t>(size, file_size - file_offset);
 	if (readable == 0) {
-		file.Close();
 		return OK;
 	}
 
 	static thread_local std::vector<uint8_t> buffer;
-	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
+	const auto buffer_size =
+	    static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
 	if (buffer.size() < buffer_size) {
 		buffer.resize(buffer_size);
 	}
@@ -1285,7 +1384,9 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		const auto request =
 		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - *bytes_read));
 		uint32_t read = 0;
-		file.Read(buffer.data(), request, &read);
+		if (!file->ReadAt(file_offset + *bytes_read, buffer.data(), request, &read)) {
+			return LibKernel::KERNEL_ERROR_EIO;
+		}
 		if (read == 0) {
 			break;
 		}
@@ -1293,7 +1394,6 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		*bytes_read += read;
 	}
 
-	file.Close();
 	return OK;
 }
 
@@ -2377,6 +2477,11 @@ static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id) 
 	return AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH;
 }
 
+static int KYTY_SYSV_ABI AmprStubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 } // namespace Ampr
 
 LIB_DEFINE(InitAmpr_1) {
@@ -2478,6 +2583,8 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("NnKhlMJtIsI", Ampr::AmmSubmitCommandBufferAndGetId);
 	LIB_FUNC("OJf3vCckPAM", Ampr::AmmSubmitCommandBufferAndGetResult);
 	LIB_FUNC("HXymib4T8gc", Ampr::AmmWaitCommandBufferCompletion);
+	LIB_FUNC("6jLL5BIZ88U", Ampr::AmprStubOk);
+	LIB_FUNC("FrCNL9TQ8ms", Ampr::AmprStubOk);
 }
 
 } // namespace LibAmpr

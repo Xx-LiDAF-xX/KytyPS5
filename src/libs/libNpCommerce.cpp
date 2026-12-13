@@ -133,6 +133,13 @@ static int KYTY_SYSV_ABI NpCommerceHidePsStoreIcon() {
 	return OK;
 }
 
+static int KYTY_SYSV_ABI NpCommerceSetPsStoreIconLayout(int layout) {
+	PRINT_NAME();
+
+	g_ps_store_icon_pos = layout;
+	return OK;
+}
+
 LIB_DEFINE(InitNet_1_NpCommerce) {
 	LIB_FUNC("0aR2aWmQal4", NpCommerceDialogInitialize);
 	LIB_FUNC("m-I92Ab50W8", NpCommerceDialogTerminate);
@@ -141,6 +148,7 @@ LIB_DEFINE(InitNet_1_NpCommerce) {
 	LIB_FUNC("LR5cwFMMCVE", NpCommerceDialogUpdateStatus);
 	LIB_FUNC("DHmwsa6S8Tc", NpCommerceShowPsStoreIcon);
 	LIB_FUNC("dsqCVsNM0Zg", NpCommerceHidePsStoreIcon);
+	LIB_FUNC("uKTDW8hk-ts", NpCommerceSetPsStoreIconLayout);
 }
 
 } // namespace LibNpCommerce

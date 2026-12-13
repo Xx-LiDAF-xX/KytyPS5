@@ -12,10 +12,14 @@
 #include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
+#include <mutex>
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
-	HANDLE handle;
+	HANDLE         handle       = INVALID_HANDLE_VALUE;
+	HANDLE         pread_handle = INVALID_HANDLE_VALUE;
+	std::once_flag pread_once;
+	std::mutex     pread_fallback_mutex;
 };
 
 // IWYU pragma: no_include <fileapi.h>
@@ -38,6 +42,71 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 	}
 }
 
+namespace {
+
+struct ThreadOverlappedEvent {
+	HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	~ThreadOverlappedEvent() {
+		if (handle != nullptr) {
+			CloseHandle(handle);
+		}
+	}
+};
+
+} // namespace
+
+bool SysFilePread(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
+                  uint32_t* bytes_read) {
+	if (size == 0) {
+		if (bytes_read != nullptr) {
+			*bytes_read = 0;
+		}
+		return true;
+	}
+
+	std::call_once(f.pread_once, [&f] {
+		f.pread_handle = ReOpenFile(f.handle, GENERIC_READ, FILE_SHARE_POSIX, FILE_FLAG_OVERLAPPED);
+	});
+
+	if (f.pread_handle != INVALID_HANDLE_VALUE) {
+		thread_local ThreadOverlappedEvent tls_event;
+		if (tls_event.handle != nullptr) {
+			ResetEvent(tls_event.handle);
+			OVERLAPPED ov {};
+			ov.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFFu);
+			ov.OffsetHigh = static_cast<DWORD>((offset >> 32u) & 0xFFFFFFFFu);
+			ov.hEvent     = tls_event.handle;
+
+			DWORD r   = 0;
+			BOOL  ok  = ReadFile(f.pread_handle, data, size, nullptr, &ov);
+			DWORD err = ok != 0 ? DWORD {ERROR_SUCCESS} : GetLastError();
+			if (ok != 0 || err == ERROR_IO_PENDING) {
+				ok  = GetOverlappedResult(f.pread_handle, &ov, &r, TRUE);
+				err = ok != 0 ? ERROR_SUCCESS : GetLastError();
+			}
+			if (bytes_read != nullptr) {
+				*bytes_read = r;
+			}
+			// An offset at or beyond EOF is a successful zero-byte positional read.
+			return ok != 0 || err == ERROR_HANDLE_EOF;
+		}
+	}
+
+	std::lock_guard lock(f.pread_fallback_mutex);
+	const auto      saved = SysFileTell(f);
+	DWORD           r     = 0;
+	bool            read_ok = false;
+	if (SysFileSeek(f, offset)) {
+		const BOOL ok = ReadFile(f.handle, data, size, &r, nullptr);
+		read_ok       = ok != 0 || GetLastError() == ERROR_HANDLE_EOF;
+	}
+	const bool restored = SysFileSeek(f, saved);
+	if (bytes_read != nullptr) {
+		*bytes_read = static_cast<uint32_t>(r);
+	}
+	return read_ok && restored;
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	DWORD w = 0;
 	WriteFile(f.handle, data, size, &w, nullptr);
@@ -53,7 +122,9 @@ static sys_file_t* OpenHostFile(const std::filesystem::path& file_name, DWORD ac
 	if (handle == INVALID_HANDLE_VALUE) {
 		return nullptr;
 	}
-	return new sys_file_t {handle};
+	auto* out   = new sys_file_t {};
+	out->handle = handle;
+	return out;
 }
 
 sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
@@ -74,6 +145,9 @@ sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 }
 
 void SysFileClose(sys_file_t* f) {
+	if (f->pread_handle != INVALID_HANDLE_VALUE) {
+		CloseHandle(f->pread_handle);
+	}
 	CloseHandle(f->handle);
 	delete f;
 }

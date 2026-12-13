@@ -55,6 +55,8 @@ uint64_t* VideoOutGetBufferLabels(int handle, int* bus);
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);
 KYTY_SYSV_ABI int  VideoOutSetFlipMaster(int slave_handle, int master_handle);
+KYTY_SYSV_ABI int  VideoOutClearFlipMaster(int handle);
+KYTY_SYSV_ABI int  VideoOutSetGlobalBlendSpace(int32_t blend_space, uint64_t flags);
 KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* attribute,
                                                    uint64_t option);
 KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribute,

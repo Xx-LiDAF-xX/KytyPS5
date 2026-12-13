@@ -475,6 +475,32 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetTiming(int32_t timing) {
 	return OK;
 }
 
+static int32_t KYTY_SYSV_ABI Hmd2Close(int32_t handle) {
+	PRINT_NAME();
+	if (!g_initialized.load(std::memory_order_acquire)) {
+		return ERROR_NOT_INITIALIZED;
+	}
+	if (handle != HMD_HANDLE) {
+		return ERROR_HANDLE_INVALID;
+	}
+	return OK;
+}
+
+static int32_t KYTY_SYSV_ABI Hmd2ReprojectionDisableVrMode() {
+	PRINT_NAME();
+	auto* state = GetReprojectionState();
+	if (state == nullptr) {
+		return ERROR_REPROJECTION_NOT_INITIALIZED;
+	}
+	state->output_mode.store(0, std::memory_order_release);
+	return OK;
+}
+
+static int32_t KYTY_SYSV_ABI Hmd2StubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 } // namespace Hmd2
 
 LIB_DEFINE(InitHmd2_1) {
@@ -486,8 +512,10 @@ LIB_DEFINE(InitHmd2_1) {
 	LIB_FUNC("-C2nkoEYOnU", Hmd2::Hmd2ReprojectionQueryDisplayBufferSizeAlign);
 	LIB_FUNC("C0rPwER-yxg", Hmd2::Hmd2ReprojectionInitialize);
 	LIB_FUNC("VVvFh51o20s", Hmd2::Hmd2ReprojectionEnableVrMode);
+	LIB_FUNC("wj1kOyNF4vM", Hmd2::Hmd2ReprojectionDisableVrMode);
 	LIB_FUNC("FkQX7rjFomk", Hmd2::Hmd2ReprojectionSetTiming);
 	LIB_FUNC("f3kPeoTZnIE", Hmd2::Hmd2Open);
+	LIB_FUNC("oPhtjySuHa8", Hmd2::Hmd2Close);
 	LIB_FUNC("Al4qjNREVQQ", Hmd2::Hmd2SetVibration);
 	LIB_FUNC("Ocf081WpBpA", Hmd2::Hmd2ReprojectionBeginFrame);
 	LIB_FUNC("SVEG+1D7qHA", Hmd2::Hmd2ReprojectionGetPredictedDisplayTime);
@@ -496,6 +524,8 @@ LIB_DEFINE(InitHmd2_1) {
 	LIB_FUNC("8GkaY2B7opM", Hmd2::Hmd2ReprojectionGetStatus);
 	LIB_FUNC("lAoFUedcfqA", Hmd2::Hmd2GazeGetResult);
 	LIB_FUNC("retc+-uRMhk", Hmd2::Hmd2GazeGetResultForFoveatedRendering);
+	LIB_FUNC("QxBJF-G2v5k", Hmd2::Hmd2StubOk);
+	LIB_FUNC("uv0Ae+jCeWY", Hmd2::Hmd2StubOk);
 }
 
 } // namespace Libs

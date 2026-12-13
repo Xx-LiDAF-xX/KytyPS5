@@ -744,6 +744,21 @@ int KYTY_SYSV_ABI LibcHeapErrorReportForGame(uint64_t msp, uint64_t ptr, uint64_
 	return 0;
 }
 
+static int KYTY_SYSV_ABI LibcInternalExtReport(const char* msg) {
+	if (msg != nullptr) {
+		LOGF("(LibcInternalExt): %s\n", msg);
+	}
+	return 0;
+}
+
+static int KYTY_SYSV_ABI LibcInternalExtNoop() {
+	return 0;
+}
+
+static int KYTY_SYSV_ABI LibcInternalExtSetState(int /*state*/) {
+	return 0;
+}
+
 LIB_DEFINE(InitLibcInternal_1) {
 	LibcInternalExt::InitLibcInternalExt_1(s);
 
@@ -778,6 +793,9 @@ LIB_DEFINE(InitLibcInternal_1) {
 	LIB_FUNC("eLdDw6l0-bU", LibcInternal::snprintf);
 
 	LIB_FUNC_IN("LibcInternalExt", "al3JzFI9MQ0", LibcInternal::LibcHeapErrorReportForGame);
+	LIB_FUNC_IN("LibcInternalExt", "EHsF2i9FXPM", LibcInternal::LibcInternalExtReport);
+	LIB_FUNC_IN("LibcInternalExt", "OQ-dzhlnM28", LibcInternal::LibcInternalExtNoop);
+	LIB_FUNC_IN("LibcInternalExt", "tB59hFLH3SA", LibcInternal::LibcInternalExtSetState);
 }
 
 } // namespace LibcInternal

@@ -269,12 +269,25 @@ GetPlayAreaBoundaryGeometry(SceVrTracker2PlayAreaBoundaryGeometryData* geometry)
 	return ERROR_NOT_AVAILABLE_IN_CURRENT_PLAY_AREA_MODE;
 }
 
+static int32_t KYTY_SYSV_ABI UnregisterDevice(int32_t handle) {
+	PRINT_NAME();
+	if (!g_initialized.load()) {
+		return ERROR_NOT_INIT;
+	}
+	for (auto& dev: g_devices) {
+		int32_t expected = handle;
+		dev.compare_exchange_strong(expected, -1);
+	}
+	return OK;
+}
+
 } // namespace VrTracker2
 
 LIB_DEFINE(InitVrTracker2_1) {
 	LIB_FUNC("TwqZnaIjWv4", VrTracker2::QueryMemory);
 	LIB_FUNC("6Jy73SRfG-o", VrTracker2::Initialize);
 	LIB_FUNC("Dog+g25QYjw", VrTracker2::RegisterDevice);
+	LIB_FUNC("kFt4MB3SUEk", VrTracker2::UnregisterDevice);
 	LIB_FUNC("J4Vh3VVX0iU", VrTracker2::GetResult);
 	LIB_FUNC("UVCMLmS-Eas", VrTracker2::SetCoordinateSystem);
 	LIB_FUNC("SCph4ZbkqzU", VrTracker2::GetPlayAreaBoundaryGeometry);

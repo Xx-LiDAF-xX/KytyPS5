@@ -1,14 +1,44 @@
+#include "common/common.h"
 #include "common/pkg/pkgBlockCache.h"
 
 #include <algorithm>
 #include <thread>
 #include <utility>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace Common::Pkg {
 
 namespace {
 
-constexpr unsigned kMaxDecodeConcurrency = 4;
+constexpr unsigned kMaxDecodeConcurrency = 6;
+constexpr size_t   kMinSharedBudgetBytes = 256u * 1024u * 1024u;
+constexpr size_t   kMaxSharedBudgetBytes = 1024u * 1024u * 1024u;
+
+uint64_t QueryHostTotalMemoryBytes() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	if (GlobalMemoryStatusEx(&status) != 0) {
+		return status.ullTotalPhys;
+	}
+	return 0;
+#else
+	const long pages     = sysconf(_SC_PHYS_PAGES);
+	const long page_size = sysconf(_SC_PAGESIZE);
+	if (pages > 0 && page_size > 0) {
+		return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+	}
+	return 0;
+#endif
+}
 
 } // namespace
 
@@ -18,10 +48,21 @@ PkgBlockCache::PkgBlockCache(size_t budgetBytes, unsigned maxConcurrentDecodes)
 
 PkgBlockCache::~PkgBlockCache() = default;
 
+size_t PkgBlockCache::AdaptiveDefaultBudgetBytes() noexcept {
+	const uint64_t total_ram = QueryHostTotalMemoryBytes();
+	if (total_ram == 0) {
+		return kDefaultBudgetBytes;
+	}
+	const uint64_t target = total_ram / 32u;
+	return static_cast<size_t>(
+	    std::clamp<uint64_t>(target, kMinSharedBudgetBytes, kMaxSharedBudgetBytes));
+}
+
 std::shared_ptr<PkgBlockCache> PkgBlockCache::Shared() {
 	// Function-local static: initialised once, thread-safe, and outlives readers
 	// (readers also hold a shared_ptr, so it cannot be destroyed under them).
-	static std::shared_ptr<PkgBlockCache> cache = std::make_shared<PkgBlockCache>();
+	static std::shared_ptr<PkgBlockCache> cache =
+	    std::make_shared<PkgBlockCache>(AdaptiveDefaultBudgetBytes());
 	return cache;
 }
 
@@ -160,6 +201,11 @@ PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const D
 		}
 		return Lookup {std::move(data), false, false, true};
 	}
+}
+
+bool PkgBlockCache::IsResidentOrInFlight(const PkgBlockKey& key) const {
+	std::lock_guard lock(m_mutex);
+	return m_cache.find(key) != m_cache.end() || m_inFlight.find(key) != m_inFlight.end();
 }
 
 void PkgBlockCache::Clear() {

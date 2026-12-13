@@ -28,10 +28,32 @@ static int KYTY_SYSV_ABI ConvertKeycodeGetImeKeyboardType(int32_t user_id, uint3
 	return OK;
 }
 
+static int KYTY_SYSV_ABI ConvertKeycodeGetCharacter(uint32_t /*keycode*/, uint32_t /*modifiers*/,
+                                                    uint32_t* out_char) {
+	PRINT_NAME();
+	if (out_char == nullptr) {
+		return CONVERT_KEYCODE_ERROR_INVALID_ADDRESS;
+	}
+	*out_char = 0;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI ConvertKeycodeGetVirtualKeycode(uint32_t /*keycode*/,
+                                                         uint32_t* out_vkey) {
+	PRINT_NAME();
+	if (out_vkey == nullptr) {
+		return CONVERT_KEYCODE_ERROR_INVALID_ADDRESS;
+	}
+	*out_vkey = 0;
+	return OK;
+}
+
 } // namespace ConvertKeycode
 
 LIB_DEFINE(InitConvertKeycode_1) {
 	LIB_FUNC("mUuUOWI-C+0", ConvertKeycode::ConvertKeycodeGetImeKeyboardType);
+	LIB_FUNC("QjGCaJbRib4", ConvertKeycode::ConvertKeycodeGetCharacter);
+	LIB_FUNC("vIsoJsLvvlM", ConvertKeycode::ConvertKeycodeGetVirtualKeycode);
 }
 
 } // namespace Libs

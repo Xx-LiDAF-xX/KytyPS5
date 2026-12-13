@@ -103,6 +103,9 @@ public:
 	// concurrent callers. Exceptions from `decode` are replayed to every waiter.
 	Lookup GetOrDecode(const PkgBlockKey& key, const Decoder& decode);
 
+	// True when `key` is already resident or currently being decoded by another thread.
+	[[nodiscard]] bool IsResidentOrInFlight(const PkgBlockKey& key) const;
+
 	// Drops every cached block (in-flight decodes are unaffected). Mainly for
 	// tests and explicit memory pressure handling.
 	void Clear();
@@ -110,6 +113,7 @@ public:
 	[[nodiscard]] Stats  Snapshot() const;
 	[[nodiscard]] size_t BudgetBytes() const noexcept { return m_budgetBytes; }
 	[[nodiscard]] size_t UsedBytes() const;
+	[[nodiscard]] static size_t AdaptiveDefaultBudgetBytes() noexcept;
 
 private:
 	struct Entry {

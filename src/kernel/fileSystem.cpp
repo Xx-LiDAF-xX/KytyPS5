@@ -82,6 +82,11 @@ struct File {
 	Common::Mutex                       mutex;
 	std::vector<uint8_t>                dirents;
 	uint64_t                            dents_offset;
+	bool                                has_immutable_size = false;
+	uint64_t                            immutable_size     = 0;
+	uint32_t                            active_ops         = 0;
+	bool                                closing            = false;
+	Common::CondVar                     close_cv;
 };
 
 class FileDescriptors {
@@ -93,6 +98,9 @@ public:
 
 	int   CreateDescriptor();
 	void  DeleteDescriptor(int d);
+	bool  BeginClose(int d, File** out_file);
+	File* PinFile(int d);
+	void  UnpinFile(File* file);
 	File* GetFile(int d);
 	File* GetFile(const std::filesystem::path& real_name);
 	void  CloseAll();
@@ -236,6 +244,59 @@ void FileDescriptors::DeleteDescriptor(int d) {
 	Descriptors::Release(d);
 }
 
+bool FileDescriptors::BeginClose(int d, File** out_file) {
+	m_mutex.Lock();
+	const auto index = static_cast<size_t>(d - DESCRIPTOR_MIN);
+	if (index >= m_files.size() || m_files[index] == nullptr || !m_files[index]->opened ||
+	    m_files[index]->closing) {
+		m_mutex.Unlock();
+		return false;
+	}
+	auto* file    = m_files[index];
+	file->closing = true;
+	while (file->active_ops > 0) {
+		file->close_cv.Wait(&m_mutex);
+	}
+	*out_file = file;
+	m_mutex.Unlock();
+	return true;
+}
+
+File* FileDescriptors::PinFile(int d) {
+	Common::LockGuard lock(m_mutex);
+	const auto        index = static_cast<size_t>(d - DESCRIPTOR_MIN);
+	if (index >= m_files.size()) {
+		return nullptr;
+	}
+	auto* file = m_files[index];
+	if (file == nullptr || !file->opened || file->closing) {
+		return nullptr;
+	}
+	++file->active_ops;
+	return file;
+}
+
+void FileDescriptors::UnpinFile(File* file) {
+	if (file == nullptr) {
+		return;
+	}
+	Common::LockGuard lock(m_mutex);
+	if (file->active_ops > 0 && --file->active_ops == 0 && file->closing) {
+		file->close_cv.SignalAll();
+	}
+}
+
+struct ScopedPinnedFile {
+	File* file = nullptr;
+	explicit ScopedPinnedFile(int d): file(g_files != nullptr ? g_files->PinFile(d) : nullptr) {}
+	~ScopedPinnedFile() {
+		if (file != nullptr && g_files != nullptr) {
+			g_files->UnpinFile(file);
+		}
+	}
+	KYTY_CLASS_NO_COPY(ScopedPinnedFile);
+};
+
 File* FileDescriptors::GetFile(int d) {
 	Common::LockGuard lock(m_mutex);
 
@@ -261,10 +322,14 @@ File* FileDescriptors::GetFile(const std::filesystem::path& real_name) {
 }
 
 void FileDescriptors::CloseAll() {
-	Common::LockGuard lock(m_mutex);
+	m_mutex.Lock();
 
 	for (auto& f: m_files) {
 		if (f != nullptr) {
+			f->closing = true;
+			while (f->active_ops > 0) {
+				f->close_cv.Wait(&m_mutex);
+			}
 			if (f->opened) {
 				f->f.Close();
 			}
@@ -272,6 +337,8 @@ void FileDescriptors::CloseAll() {
 			f = nullptr;
 		}
 	}
+
+	m_mutex.Unlock();
 }
 
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
@@ -312,7 +379,10 @@ static std::string NormalizeGuestPath(std::string_view mounted_name) {
 	normalized.erase(std::unique(normalized.begin(), normalized.end(),
 	                             [](char a, char b) { return a == '/' && b == '/'; }),
 	                 normalized.end());
-	return normalized;
+	// Games commonly pass paths such as "/app0/./data/file". Collapse dot
+	// components before mapping to a host path or an archive member; archive
+	// readers index members by their canonical names and do not interpret ".".
+	return Common::PathToGenericString(Common::PathFromUtf8(normalized).lexically_normal());
 }
 
 bool MountPoints::IsMountPoint(const std::string& point) {
@@ -599,6 +669,11 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			g_files->DeleteDescriptor(descriptor);
 			return KERNEL_ERROR_EACCES;
 		}
+
+		if (Common::IsArchivePath(file->real_name)) {
+			file->has_immutable_size = true;
+			file->immutable_size     = file->f.Size();
+		}
 	}
 
 	file->opened = true;
@@ -617,13 +692,10 @@ int KYTY_SYSV_ABI KernelClose(int d) {
 		return (result == OK ? OK : PosixToKernel(::Libs::Network::NetToPosix(result)));
 	}
 
-	auto* file = g_files->GetFile(d);
-
-	if (file == nullptr) {
+	File* file = nullptr;
+	if (!g_files->BeginClose(d, &file) || file == nullptr) {
 		return KERNEL_ERROR_EBADF;
 	}
-
-	EXIT_IF(!file->opened);
 
 	if (!file->directory && file->special == SpecialFile::None) {
 		file->f.Close();
@@ -809,15 +881,14 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	auto* file = g_files->GetFile(d);
+	ScopedPinnedFile pinned(d);
+	auto*            file = pinned.file;
 
 	if (file == nullptr) {
 		return KERNEL_ERROR_EBADF;
 	}
 
 	EXIT_NOT_IMPLEMENTED(file->directory);
-
-	EXIT_IF(!file->opened);
 
 	EXIT_NOT_IMPLEMENTED(nbytes > UINT_MAX);
 
@@ -830,25 +901,31 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 		return static_cast<int64_t>(nbytes);
 	}
 
-	file->mutex.Lock();
+	const bool serialize_writable = file->writable.load(std::memory_order_acquire);
+	if (serialize_writable) {
+		file->mutex.Lock();
+	}
 
-	bool       is_invalid = file->f.IsInvalid();
-	auto       pos        = file->f.Tell();
-	const auto file_size  = file->f.Size();
-	const auto remaining =
-	    static_cast<uint64_t>(offset) < file_size ? file_size - static_cast<uint64_t>(offset) : 0;
-	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
-	                         std::min<uint64_t>(nbytes, remaining));
-	uint32_t bytes_read = 0;
-	file->f.Seek(offset);
-	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
-	const bool read_failed = file->f.HasReadError();
-	file->f.Seek(pos);
+	const bool is_invalid = file->f.IsInvalid();
+	uint32_t   bytes_read = 0;
+	bool       read_ok    = false;
+	if (!is_invalid) {
+		const auto file_size = file->has_immutable_size ? file->immutable_size : file->f.Size();
+		const auto remaining = static_cast<uint64_t>(offset) < file_size
+		                           ? file_size - static_cast<uint64_t>(offset)
+		                           : 0;
+		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
+		                         std::min<uint64_t>(nbytes, remaining));
+		read_ok = file->f.ReadAt(static_cast<uint64_t>(offset), buf, static_cast<uint32_t>(nbytes),
+		                         &bytes_read);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	}
 
-	file->mutex.Unlock();
+	if (serialize_writable) {
+		file->mutex.Unlock();
+	}
 
-	if (is_invalid || read_failed) {
+	if (is_invalid || !read_ok) {
 		LOGF("\tfile is invalid\n");
 		return KERNEL_ERROR_EIO;
 	}
@@ -901,12 +978,12 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 	if (::Libs::Network::Net::IsSocket(d)) {
 		return KERNEL_ERROR_ESPIPE;
 	}
-	auto* file = g_files->GetFile(d);
-	if (file == nullptr || !file->opened || !file->readable) {
+	ScopedPinnedFile pinned(d);
+	auto*            file = pinned.file;
+	if (file == nullptr || !file->readable) {
 		return KERNEL_ERROR_EBADF;
 	}
 
-	Common::LockGuard lock(file->mutex);
 	if (file->directory) {
 		return KERNEL_ERROR_EISDIR;
 	}
@@ -923,17 +1000,24 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		}
 		return static_cast<int64_t>(total);
 	}
+
+	const bool serialize_writable = file->writable.load(std::memory_order_acquire);
+	if (serialize_writable) {
+		file->mutex.Lock();
+	}
+
 	if (file->f.IsInvalid()) {
+		if (serialize_writable) {
+			file->mutex.Unlock();
+		}
 		return KERNEL_ERROR_EIO;
 	}
 
-	const auto position  = file->f.Tell();
-	const auto file_size = file->f.Size();
-	if (!file->f.Seek(static_cast<uint64_t>(offset))) {
-		return KERNEL_ERROR_EIO;
-	}
-	auto    remaining  = static_cast<uint64_t>(offset) < file_size ? file_size - offset : 0;
-	int64_t bytes_read = 0;
+	const auto file_size   = file->has_immutable_size ? file->immutable_size : file->f.Size();
+	auto       remaining   = static_cast<uint64_t>(offset) < file_size ? file_size - offset : 0;
+	uint64_t   cursor      = static_cast<uint64_t>(offset);
+	int64_t    bytes_read  = 0;
+	bool       read_failed = false;
 	for (const auto& buffer: buffers) {
 		if (remaining == 0) {
 			break;
@@ -944,20 +1028,20 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		const auto count = static_cast<uint32_t>(std::min<uint64_t>(buffer.iov_len, remaining));
 		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base), count);
 		uint32_t bytes = 0;
-		file->f.Read(buffer.iov_base, count, &bytes);
+		if (!file->f.ReadAt(cursor, buffer.iov_base, count, &bytes)) {
+			read_failed = true;
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
 		bytes_read += bytes;
+		cursor += bytes;
 		remaining -= bytes;
-		if (file->f.HasReadError()) {
-			break;
-		}
-		if (bytes < count) {
+		if (read_failed || bytes < count) {
 			break;
 		}
 	}
-	const bool read_failed = file->f.HasReadError();
-	if (!file->f.Seek(position)) {
-		return KERNEL_ERROR_EIO;
+
+	if (serialize_writable) {
+		file->mutex.Unlock();
 	}
 	if (read_failed) {
 		return KERNEL_ERROR_EIO;

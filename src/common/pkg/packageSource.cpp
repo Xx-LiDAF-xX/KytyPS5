@@ -13,6 +13,19 @@ namespace Common::Pkg {
 struct PackageSource::WinHandle {
 	HANDLE handle = INVALID_HANDLE_VALUE;
 };
+
+namespace {
+
+struct ThreadOverlappedEvent {
+	HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	~ThreadOverlappedEvent() {
+		if (handle != nullptr) {
+			CloseHandle(handle);
+		}
+	}
+};
+
+} // namespace
 } // namespace Common::Pkg
 #else
 #include <fcntl.h>
@@ -106,17 +119,19 @@ void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const
 	uint64_t done = 0;
 	while (done < size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		thread_local ThreadOverlappedEvent tlsEvent;
+		if (tlsEvent.handle == nullptr) {
+			throw PkgException(PkgError::Io, "PKG overlapped read event creation failed.");
+		}
+		ResetEvent(tlsEvent.handle);
 		OVERLAPPED overlapped {};
 		uint64_t position = static_cast<uint64_t>(offset) + done;
 		overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
 		overlapped.OffsetHigh = static_cast<DWORD>((position >> 32) & 0xFFFFFFFFu);
-		overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (overlapped.hEvent == nullptr) {
-			throw PkgException(PkgError::Io, "PKG overlapped read event creation failed.");
-		}
+		overlapped.hEvent = tlsEvent.handle;
+		const DWORD request = static_cast<DWORD>(std::min<uint64_t>(size - done, 0x40000000ull));
 		DWORD got = 0;
-		BOOL ok = ReadFile(m_handle->handle, out + done, static_cast<DWORD>(size - done), &got,
-		                   &overlapped);
+		BOOL ok = ReadFile(m_handle->handle, out + done, request, &got, &overlapped);
 		DWORD err = ok ? ERROR_SUCCESS : GetLastError();
 		if (!ok && err == ERROR_IO_PENDING) {
 			// The read is still active. Wait for this operation and take the
@@ -124,7 +139,6 @@ void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const
 			ok = GetOverlappedResult(m_handle->handle, &overlapped, &got, TRUE);
 			err = ok ? ERROR_SUCCESS : GetLastError();
 		}
-		CloseHandle(overlapped.hEvent);
 		if (!ok) {
 			if (err == ERROR_HANDLE_EOF) {
 				break;

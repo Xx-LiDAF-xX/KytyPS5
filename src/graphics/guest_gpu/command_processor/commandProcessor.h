@@ -105,6 +105,8 @@ public:
 	template <typename T>
 	void WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op);
 	void MemSemaphore(uint64_t* counter, bool signal, bool write);
+	void AtomicMem(uint32_t op, uint32_t command, void* addr, uint64_t src_data, uint64_t cmp_data);
+	void FillBuffer16(uint64_t dst, uint64_t size_in_bytes, const uint32_t value[4]);
 	void WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num, uint32_t write_control);
 	void WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes);
 	void GetLodStats(volatile uint32_t* dst, uint32_t size, bool reset);

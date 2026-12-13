@@ -673,9 +673,11 @@ void TestSysmoduleReferences() {
   const auto unload = resolve("eR2bZFAAU0Q");
   const auto is_loaded = resolve("fMP5NHUOaMk");
   constexpr int unloaded = static_cast<int>(0x805a1001u);
-  Check(load(0x115) == Libs::LibKernel::KERNEL_ERROR_ENOENT && is_loaded(0x115) == unloaded &&
-            unload(0x115) == unloaded,
-        "missing packaged NpCppWebApi fails without recording a loaded module");
+  Check(load(0x115) == OK && is_loaded(0x115) == OK,
+        "missing packaged NpCppWebApi uses the HLE module fallback");
+  Check(load(0x115) == OK && unload(0x115) == OK && is_loaded(0x115) == OK &&
+            unload(0x115) == OK && is_loaded(0x115) == unloaded,
+        "HLE NpCppWebApi module references unload cleanly");
   Check(load(0x113) == OK && is_loaded(0xb4) == unloaded,
         "loading entitlement access does not mark AppContent loaded");
   Check(unload(0x113) == OK, "release independent module reference");
@@ -696,9 +698,9 @@ void TestSysmoduleReferences() {
       reinterpret_cast<int (KYTY_SYSV_ABI *)(uint16_t, int, int, int, int*)>(
           internal_symbol->vaddr);
   int result = -1;
-  Check(internal_load(0x115, 0, 0, 0, &result) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
-            result == Libs::LibKernel::KERNEL_ERROR_ENOENT && is_loaded(0x115) == unloaded,
-        "internal module loading propagates missing native module failure");
+  Check(internal_load(0x115, 0, 0, 0, &result) == OK && result == OK &&
+            is_loaded(0x115) == OK && unload(0x115) == OK && is_loaded(0x115) == unloaded,
+        "internal NpCppWebApi load uses and releases the HLE fallback");
   Check(internal_load(0xb4, 0, 0, 0, &result) == OK && result == OK &&
             is_loaded(0xb4) == OK && unload(0xb4) == OK && is_loaded(0xb4) == unloaded,
         "internal and public module operations share load state");
@@ -1178,16 +1180,19 @@ void TestAioBatches() {
   Result result {};
   Request request {2, buffer.size(), buffer.data(), &result, fd};
   for (int i = 0; i < 2; ++i) {
+    int32_t completion_state = -1;
     Check(submit(&request, 1, 2, &ids[i]) == OK &&
+              wait(ids[i], &completion_state, nullptr) == OK && completion_state == 3 &&
               result.return_value == buffer.size() && result.state == 3 &&
               std::memcmp(buffer.data(), Payload + 2, buffer.size()) == 0,
-          "AIO submission reads bytes at the requested offset");
+          "AIO completion reads bytes at the requested offset");
   }
   ids[2] = -1;
   std::array<int32_t, 3> states {-1, -1, -1};
   uint32_t timeout = 0;
   Check(wait_batch(ids.data(), ids.size(), states.data(), 2, &timeout) == OK &&
-            states[0] == 3 && states[1] == 3 && states[2] == Kernel::KERNEL_ERROR_ESRCH,
+            states[0] == (3 | 0x10000) && states[1] == (3 | 0x10000) &&
+            states[2] == Kernel::KERNEL_ERROR_ESRCH,
         "OR wait observes completed reads and invalid-ID errors even with a zero timeout");
   Check(poll_one(ids[0], &states[0]) == OK && states[0] == (3 | 0x10000) &&
             poll(ids.data(), 2, states.data()) == OK &&
@@ -1371,6 +1376,8 @@ void CheckMountRoot(const std::filesystem::path &root) {
   FileSystem::Mount(root, "/app0");
   Check(FileSystem::GetRealFilename("/app0/rpf.cache") == root / "rpf.cache",
         "resolve mount descendant");
+  Check(FileSystem::GetRealFilename("/app0/./rpf.cache") == root / "rpf.cache",
+        "normalize dot components in mounted paths");
   Check(FileSystem::GetRealFilename("/app01/rpf.cache").empty(),
         "mount prefix must end at a path component");
 
@@ -1521,6 +1528,7 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   constexpr char GuestMember[] = "/app0/assets/subdir/data.bin";
   FileSystem::Mount(archive_root, "/app0");
   Check(FileSystem::GetRealFilename(GuestMember) == host_member &&
+            FileSystem::GetRealFilename("/app0/./assets/subdir/data.bin") == host_member &&
             FileSystem::GetRealFilename("/app01/eboot.bin").empty(),
         "resolve archive mounts at path-component boundaries");
   Check(FileSystem::KernelOpen("/app0/../outside.bin", 0, 0) ==
@@ -3201,6 +3209,7 @@ void TestChmodGetrusageCoredumpAndPosixExports(const std::filesystem::path &root
   };
 
   using KernelChmodFn = int(KYTY_SYSV_ABI *)(const char *, uint16_t);
+  using KernelFchmodFn = int(KYTY_SYSV_ABI *)(int, uint16_t);
   using PosixChmodFn = int(KYTY_SYSV_ABI *)(const char *, int);
   using PthreadCancelFn = int(KYTY_SYSV_ABI *)(Kernel::Pthread);
   using CoredumpSetTypeFn = int(KYTY_SYSV_ABI *)(int);
@@ -3213,6 +3222,7 @@ void TestChmodGetrusageCoredumpAndPosixExports(const std::filesystem::path &root
   using GetrusageFn = int(KYTY_SYSV_ABI *)(int, GuestRusage *);
 
   const auto kernel_chmod = reinterpret_cast<KernelChmodFn>(find("fgIsQ10xYVA"));
+  const auto kernel_fchmod = reinterpret_cast<KernelFchmodFn>(find("UtszJWHrDcA"));
   const auto posix_chmod = reinterpret_cast<PosixChmodFn>(find("z0dtnPxYgtg"));
   const auto posix_cancel = reinterpret_cast<PthreadCancelFn>(find("0D4-FVvEikw"));
   const auto posix_getpeername = find("TXFFFiNldU8");
@@ -3221,7 +3231,39 @@ void TestChmodGetrusageCoredumpAndPosixExports(const std::filesystem::path &root
   Check(posix_getpeername != 0, "Posix::getpeername resolves");
 
   const int fd = FileSystem::KernelOpen("/savedata0/chmod_test.dat", 0x602, 0666);
-  Check(fd >= 3 && FileSystem::KernelClose(fd) == OK, "create chmod fixture");
+  Check(fd >= 3, "create chmod fixture");
+  const std::string pread_payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@";
+  Check(FileSystem::KernelWrite(fd, pread_payload.data(), pread_payload.size()) ==
+            static_cast<int64_t>(pread_payload.size()),
+        "write concurrent pread fixture");
+  Check(FileSystem::KernelLseek(fd, 5, 0) == 5, "seek fixture to offset 5");
+  Check(kernel_fchmod(fd, 0644) == OK, "sceKernelFchmod succeeds on open descriptor");
+  Check(kernel_fchmod(-1, 0644) == Kernel::KERNEL_ERROR_EBADF,
+        "sceKernelFchmod rejects invalid descriptor");
+
+  std::array<std::thread, 4> readers;
+  std::atomic<bool> pread_ok{true};
+  for (int t = 0; t < 4; ++t) {
+    readers[t] = std::thread([fd, t, &pread_payload, &pread_ok] {
+      const int64_t off = t * 16;
+      std::array<char, 16> buf{};
+      for (int iter = 0; iter < 32; ++iter) {
+        const auto got = FileSystem::KernelPread(fd, buf.data(), buf.size(), off);
+        if (got != static_cast<int64_t>(buf.size()) ||
+            std::memcmp(buf.data(), pread_payload.data() + off, buf.size()) != 0) {
+          pread_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+      }
+    });
+  }
+  for (auto &th : readers) {
+    th.join();
+  }
+  Check(pread_ok.load(), "concurrent KernelPread reads exact slices without corruption");
+  Check(FileSystem::KernelLseek(fd, 0, 1) == 5,
+        "concurrent KernelPread does not disturb sequential file offset");
+  Check(FileSystem::KernelClose(fd) == OK, "close chmod fixture");
   Check(kernel_chmod("/savedata0/chmod_test.dat", 0644) == OK &&
             posix_chmod("/savedata0/chmod_test.dat", 0644) == 0,
         "chmod succeeds on writable files");

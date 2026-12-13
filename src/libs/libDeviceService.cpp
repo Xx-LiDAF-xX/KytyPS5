@@ -34,12 +34,18 @@ static int KYTY_SYSV_ABI DeviceServiceQueryDeviceInfo(uint32_t device_handle, vo
 	return OK;
 }
 
+static int KYTY_SYSV_ABI DeviceServiceTerminate() {
+	PRINT_NAME();
+	return OK;
+}
+
 } // namespace DeviceService
 
 LIB_DEFINE(InitDeviceService_1) {
 	LIB_FUNC("84fDxStrG44", DeviceService::DeviceServiceInitialize);
 	LIB_FUNC("9ddRUOV8Q5A", DeviceService::DeviceServiceGetEventState);
 	LIB_FUNC("UNMEa+5lrUA", DeviceService::DeviceServiceQueryDeviceInfo);
+	LIB_FUNC("Uq8uW74rVpU", DeviceService::DeviceServiceTerminate);
 }
 
 } // namespace Libs

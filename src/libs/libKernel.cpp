@@ -30,10 +30,13 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -1172,14 +1175,41 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 	return OK;
 }
 
+constexpr KernelModule SYNTHETIC_MODULE_BASE = 0x40000000;
+static std::atomic<KernelModule> g_next_synthetic_module_handle {SYNTHETIC_MODULE_BASE + 1};
+
+static bool ShouldSkipLleModuleLoad(std::string_view guest_path) {
+	if (guest_path.find("/fakelib/") != std::string_view::npos ||
+	    guest_path.find("\\fakelib\\") != std::string_view::npos) {
+		return true;
+	}
+	const auto slash = guest_path.find_last_of("/\\");
+	const auto base  = (slash == std::string_view::npos) ? guest_path : guest_path.substr(slash + 1);
+	return base.starts_with("libSceAgc.") || base.starts_with("libSceAgcDriver.") ||
+	       base.starts_with("libScePsml.");
+}
+
 KernelModule KYTY_SYSV_ABI KernelLoadStartModule(const char* module_file_name, size_t args,
                                                  const void* argp, uint32_t flags,
                                                  const KernelLoadModuleOpt* opt, int* res) {
 	PRINT_NAME();
 
-	// EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	if (module_file_name == nullptr) {
+		if (res != nullptr) {
+			*res = KERNEL_ERROR_EINVAL;
+		}
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	LOGF("\tmodule_file_name = %s\n", module_file_name);
+
+	if (ShouldSkipLleModuleLoad(module_file_name)) {
+		LOGF("\tskipping HLE-owned/backport module = %s\n", module_file_name);
+		if (res != nullptr) {
+			*res = OK;
+		}
+		return g_next_synthetic_module_handle.fetch_add(1, std::memory_order_relaxed);
+	}
 
 	EXIT_NOT_IMPLEMENTED(flags != 0);
 	EXIT_NOT_IMPLEMENTED(opt != nullptr);
@@ -1237,6 +1267,13 @@ int KYTY_SYSV_ABI KernelStopUnloadModule(KernelModule handle, size_t args, const
 
 	EXIT_NOT_IMPLEMENTED(flags != 0);
 	EXIT_NOT_IMPLEMENTED(opt != nullptr);
+
+	if (handle >= SYNTHETIC_MODULE_BASE) {
+		if (res != nullptr) {
+			*res = OK;
+		}
+		return OK;
+	}
 
 	auto* program = rt->FindProgramById(handle);
 
@@ -2225,6 +2262,16 @@ int64_t KYTY_SYSV_ABI recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	return Network::Net::Recvfrom(s, buf, len, flags, addr, addrlen);
 }
 
+int64_t KYTY_SYSV_ABI recvmsg(int /*s*/, void* msg, int /*flags*/) {
+	PRINT_NAME();
+	if (msg == nullptr) {
+		*GetErrorAddr() = POSIX_EINVAL;
+		return -1;
+	}
+	*GetErrorAddr() = POSIX_EAGAIN;
+	return -1;
+}
+
 int KYTY_SYSV_ABI inet_pton(int af, const char* src, void* dst) {
 	PRINT_NAME();
 
@@ -2274,6 +2321,20 @@ static void LogExperimentalSyncOnAddress(std::atomic_bool& logged, const char* f
 int KYTY_SYSV_ABI KernelSyncOnAddressWait(volatile uint32_t* address, uint32_t expected,
                                           const uint32_t* timeout_micros) {
 	return LibKernel::SyncOnAddress::Wait32(address, expected, timeout_micros);
+}
+
+int KYTY_SYSV_ABI KernelSyncOnAddressWait8(volatile uint8_t* address, uint8_t expected,
+                                           const uint32_t* timeout_micros) {
+	static std::atomic_bool logged {false};
+	LogExperimentalSyncOnAddress(logged, "sceKernelSyncOnAddressWait8");
+	return LibKernel::SyncOnAddress::Wait8(address, expected, timeout_micros);
+}
+
+int KYTY_SYSV_ABI KernelSyncOnAddressWait16(volatile uint16_t* address, uint16_t expected,
+                                            const uint32_t* timeout_micros) {
+	static std::atomic_bool logged {false};
+	LogExperimentalSyncOnAddress(logged, "sceKernelSyncOnAddressWait16");
+	return LibKernel::SyncOnAddress::Wait16(address, expected, timeout_micros);
 }
 
 int KYTY_SYSV_ABI KernelSyncOnAddressWait32(volatile uint32_t* address, uint32_t expected,
@@ -2423,6 +2484,8 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC_POSIX_KERNEL("oBr313PppNE", Posix::sendto);
 	LIB_FUNC_POSIX_KERNEL("Ez8xjo9UF4E", Posix::recv);
 	LIB_FUNC_POSIX_KERNEL("lUk6wrGXyMw", Posix::recvfrom);
+	LIB_FUNC_POSIX_KERNEL("hI7oVeOluPM", Posix::recvmsg);
+	LIB_FUNC_POSIX_KERNEL("0wu33hunNdE", LibKernel::KernelSleep);
 	LIB_FUNC("4n51s0zEf0c", Posix::inet_pton);
 	LIB_FUNC("5jRCs2axtr4", Posix::inet_ntop);
 	LIB_FUNC_IN("libkernel", "cfwBSQyr5Ys", cfwBSQyr5Ys);
@@ -2470,6 +2533,62 @@ int KYTY_SYSV_ABI sceCoredumpSetUserDataType(int type) {
 	LOGF("\t type = %d\n", type);
 
 	return OK;
+}
+
+constexpr int COREDUMP_ERROR_NOT_AVAILABLE = static_cast<int>(0x81180005u);
+
+int KYTY_SYSV_ABI sceCoredumpWriteUserData(const void* /*data*/, size_t /*size*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpAttachMemoryRegion(uint64_t /*addr*/, size_t /*size*/,
+                                                const char* /*name*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpAttachMemoryRegionAsUserFile(const char* /*name*/, uint64_t /*addr*/,
+                                                          size_t /*size*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpAttachUserFile(const char* /*path*/, const char* /*name*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpAttachUserMemoryFile(const char* /*name*/, const void* /*addr*/,
+                                                  size_t /*size*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpDebugTextOut(const char* /*text*/, size_t /*size*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpDebugTriggerCoredump(const char* /*msg*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpGetStopInfoCpu(void* info, size_t size) {
+	PRINT_NAME();
+	if (info != nullptr && size > 0) {
+		std::memset(info, 0, size);
+	}
+	return COREDUMP_ERROR_NOT_AVAILABLE;
+}
+
+int KYTY_SYSV_ABI sceCoredumpGetStopInfoGpu(void* info, size_t size) {
+	PRINT_NAME();
+	if (info != nullptr && size > 0) {
+		std::memset(info, 0, size);
+	}
+	return COREDUMP_ERROR_NOT_AVAILABLE;
 }
 
 } // namespace Coredump
@@ -3015,6 +3134,36 @@ int KYTY_SYSV_ABI chmod(const char* path, int mode) {
 	return POSIX_CALL(LibKernel::FileSystem::KernelChmod(path, static_cast<uint16_t>(mode)));
 }
 
+int KYTY_SYSV_ABI KernelFchmod(int fd, uint16_t /*mode*/) {
+	PRINT_NAME();
+	if (!LibKernel::FileSystem::IsOpenDescriptor(fd)) {
+		return LibKernel::KERNEL_ERROR_EBADF;
+	}
+	return OK;
+}
+
+struct KernelInternalMemorySegmentInfo {
+	void*  base;
+	size_t size;
+};
+
+static_assert(sizeof(KernelInternalMemorySegmentInfo) == 16);
+
+int KYTY_SYSV_ABI KernelInternalMemoryGetModuleSegmentInfo(
+    KernelInternalMemorySegmentInfo* out_info) {
+	PRINT_NAME();
+	if (out_info != nullptr) {
+		out_info->base = nullptr;
+		out_info->size = 0;
+	}
+	return OK;
+}
+
+void* KYTY_SYSV_ABI KernelSignal(int /*sig*/, void* /*handler*/) {
+	PRINT_NAME();
+	return nullptr;
+}
+
 int KYTY_SYSV_ABI KernelAioInitializeImpl(void* param, int32_t size) {
 	PRINT_NAME();
 
@@ -3057,89 +3206,167 @@ struct KernelAioRwRequest {
 static std::array<std::atomic_int32_t, KERNEL_AIO_MAX_QUEUE> g_kernel_aio_state = {};
 static std::atomic_int32_t                                   g_kernel_aio_next_id {1};
 
-static int32_t kernel_aio_next_id() {
-	const auto sequence = g_kernel_aio_next_id.fetch_add(1, std::memory_order_relaxed);
-	return ((sequence - 1) % (KERNEL_AIO_MAX_QUEUE - 1)) + 1;
-}
-
 static bool kernel_aio_is_valid_id(int32_t id) {
 	return id > 0 && id < KERNEL_AIO_MAX_QUEUE;
+}
+
+static int32_t kernel_aio_allocate_id() {
+	for (int32_t attempt = 0; attempt < KERNEL_AIO_MAX_QUEUE * 2; ++attempt) {
+		const auto sequence = g_kernel_aio_next_id.fetch_add(1, std::memory_order_relaxed);
+		const auto id =
+		    static_cast<int32_t>(((static_cast<uint32_t>(sequence) - 1u) %
+		                          static_cast<uint32_t>(KERNEL_AIO_MAX_QUEUE - 1)) +
+		                         1u);
+		auto cur = g_kernel_aio_state[id].load(std::memory_order_acquire);
+		if (cur == KERNEL_AIO_STATE_PROCESSING) {
+			continue;
+		}
+		if (g_kernel_aio_state[id].compare_exchange_strong(cur, KERNEL_AIO_STATE_PROCESSING,
+		                                                   std::memory_order_acq_rel)) {
+			return id;
+		}
+	}
+	return -1;
+}
+
+class KernelAioPool {
+public:
+	struct Batch {
+		int32_t                         submit_id = 0;
+		bool                            is_write  = false;
+		std::vector<KernelAioRwRequest> items;
+	};
+
+	static KernelAioPool& Instance() {
+		static auto* pool = new KernelAioPool;
+		return *pool;
+	}
+
+	void Submit(int32_t prio, Batch batch) {
+		const size_t idx = static_cast<size_t>(std::clamp(prio, 0, 3));
+		{
+			std::lock_guard lock(m_mutex);
+			m_queues[idx].push_back(std::move(batch));
+		}
+		m_work_cv.notify_one();
+	}
+
+	template <typename Pred>
+	bool WaitUntil(Pred&& pred, const std::chrono::steady_clock::time_point* deadline) {
+		std::unique_lock lock(m_mutex);
+		if (deadline == nullptr) {
+			m_done_cv.wait(lock, std::forward<Pred>(pred));
+			return true;
+		}
+		return m_done_cv.wait_until(lock, *deadline, std::forward<Pred>(pred));
+	}
+
+private:
+	static constexpr size_t kWorkerCount = 4;
+
+	KernelAioPool() {
+		for (size_t i = 0; i < kWorkerCount; ++i) {
+			std::thread([this] { WorkerLoop(); }).detach();
+		}
+	}
+
+	void WorkerLoop() {
+		for (;;) {
+			Batch batch;
+			{
+				std::unique_lock lock(m_mutex);
+				m_work_cv.wait(lock, [this] {
+					return !m_queues[3].empty() || !m_queues[2].empty() || !m_queues[1].empty() ||
+					       !m_queues[0].empty();
+				});
+				for (int p = 3; p >= 0; --p) {
+					auto& q = m_queues[static_cast<size_t>(p)];
+					if (!q.empty()) {
+						batch = std::move(q.front());
+						q.pop_front();
+						break;
+					}
+				}
+			}
+
+			for (const auto& item: batch.items) {
+				std::atomic_ref(item.result->state)
+				    .store(static_cast<uint32_t>(KERNEL_AIO_STATE_PROCESSING),
+				           std::memory_order_release);
+				const int64_t result =
+				    batch.is_write
+				        ? LibKernel::FileSystem::KernelPwrite(item.fd, item.buf, item.nbyte,
+				                                              item.offset)
+				        : LibKernel::FileSystem::KernelPread(item.fd, item.buf, item.nbyte,
+				                                             item.offset);
+				item.result->return_value = result;
+				std::atomic_ref(item.result->state)
+				    .store(static_cast<uint32_t>(result < 0 ? KERNEL_AIO_STATE_ABORTED
+				                                            : KERNEL_AIO_STATE_COMPLETED),
+				           std::memory_order_release);
+			}
+
+			{
+				std::lock_guard lock(m_mutex);
+				g_kernel_aio_state[batch.submit_id].store(KERNEL_AIO_STATE_COMPLETED,
+				                                          std::memory_order_release);
+			}
+			m_done_cv.notify_all();
+		}
+	}
+
+	std::mutex                              m_mutex;
+	std::condition_variable                 m_work_cv;
+	std::condition_variable                 m_done_cv;
+	std::array<std::deque<Batch>, 4>        m_queues;
+};
+
+static int SubmitKernelAioBatch(KernelAioRwRequest* req, int32_t size, int32_t prio, int32_t* id,
+                                bool is_write) {
+	if (req == nullptr || id == nullptr) {
+		return LibKernel::KERNEL_ERROR_EFAULT;
+	}
+
+	if (size <= 0 || size > KERNEL_AIO_MAX_REQUESTS) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	for (int32_t i = 0; i < size; i++) {
+		if (req[i].result == nullptr) {
+			return LibKernel::KERNEL_ERROR_EFAULT;
+		}
+	}
+
+	const auto submit_id = kernel_aio_allocate_id();
+	if (submit_id < 0) {
+		return LibKernel::KERNEL_ERROR_EAGAIN;
+	}
+
+	KernelAioPool::Batch batch;
+	batch.submit_id = submit_id;
+	batch.is_write  = is_write;
+	batch.items.reserve(static_cast<size_t>(size));
+	for (int32_t i = 0; i < size; i++) {
+		std::atomic_ref(req[i].result->state)
+		    .store(static_cast<uint32_t>(KERNEL_AIO_STATE_SUBMITTED), std::memory_order_release);
+		batch.items.push_back(req[i]);
+	}
+
+	*id = submit_id;
+	KernelAioPool::Instance().Submit(prio, std::move(batch));
+	return OK;
 }
 
 int KYTY_SYSV_ABI KernelAioSubmitReadCommands(KernelAioRwRequest* req, int32_t size, int32_t prio,
                                               int32_t* id) {
 	PRINT_NAME();
-
-	if (req == nullptr || id == nullptr) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	if (size <= 0 || size > KERNEL_AIO_MAX_REQUESTS) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	const auto submit_id = kernel_aio_next_id();
-	g_kernel_aio_state[submit_id].store(KERNEL_AIO_STATE_PROCESSING, std::memory_order_release);
-
-	for (int32_t i = 0; i < size; i++) {
-		if (req[i].result == nullptr) {
-			g_kernel_aio_state[submit_id].store(KERNEL_AIO_STATE_ABORTED,
-			                                    std::memory_order_release);
-			return LibKernel::KERNEL_ERROR_EFAULT;
-		}
-
-		req[i].result->state = KERNEL_AIO_STATE_SUBMITTED;
-
-		const auto result =
-		    LibKernel::FileSystem::KernelPread(req[i].fd, req[i].buf, req[i].nbyte, req[i].offset);
-
-		req[i].result->return_value = result;
-		req[i].result->state = (result < 0 ? KERNEL_AIO_STATE_ABORTED : KERNEL_AIO_STATE_COMPLETED);
-	}
-
-	g_kernel_aio_state[submit_id].store(KERNEL_AIO_STATE_COMPLETED, std::memory_order_release);
-	*id = submit_id;
-
-	(void)prio;
-	return OK;
+	return SubmitKernelAioBatch(req, size, prio, id, false);
 }
 
 int KYTY_SYSV_ABI KernelAioSubmitWriteCommands(KernelAioRwRequest* req, int32_t size, int32_t prio,
                                                int32_t* id) {
 	PRINT_NAME();
-
-	if (req == nullptr || id == nullptr) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	if (size <= 0 || size > KERNEL_AIO_MAX_REQUESTS) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	const auto submit_id = kernel_aio_next_id();
-	g_kernel_aio_state[submit_id].store(KERNEL_AIO_STATE_PROCESSING, std::memory_order_release);
-
-	for (int32_t i = 0; i < size; i++) {
-		if (req[i].result == nullptr) {
-			g_kernel_aio_state[submit_id].store(KERNEL_AIO_STATE_ABORTED,
-			                                    std::memory_order_release);
-			return LibKernel::KERNEL_ERROR_EFAULT;
-		}
-
-		req[i].result->state = KERNEL_AIO_STATE_SUBMITTED;
-
-		const auto result =
-		    LibKernel::FileSystem::KernelPwrite(req[i].fd, req[i].buf, req[i].nbyte, req[i].offset);
-
-		req[i].result->return_value = result;
-		req[i].result->state = (result < 0 ? KERNEL_AIO_STATE_ABORTED : KERNEL_AIO_STATE_COMPLETED);
-	}
-
-	g_kernel_aio_state[submit_id].store(KERNEL_AIO_STATE_COMPLETED, std::memory_order_release);
-	*id = submit_id;
-
-	(void)prio;
-	return OK;
+	return SubmitKernelAioBatch(req, size, prio, id, true);
 }
 
 static int32_t kernel_aio_get_state(int32_t id, bool notify) {
@@ -3203,11 +3430,13 @@ int KYTY_SYSV_ABI KernelAioWaitRequests(int32_t* ids, int32_t num, int32_t* stat
 		}
 		return finished == num || (mode == KERNEL_AIO_WAIT_OR && newly_complete);
 	};
-	const auto start = std::chrono::steady_clock::now();
+	const auto start    = std::chrono::steady_clock::now();
+	const auto deadline = usec != nullptr ? start + std::chrono::microseconds(*usec)
+	                                      : std::chrono::steady_clock::time_point {};
 	for (;;) {
-		const bool complete = collect_states(false);
-		const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-		                         std::chrono::steady_clock::now() - start).count();
+		const bool complete  = collect_states(false);
+		const auto now       = std::chrono::steady_clock::now();
+		const auto elapsed   = std::chrono::duration_cast<std::chrono::microseconds>(now - start).count();
 		const bool timed_out = usec != nullptr && elapsed >= *usec;
 		if (complete || timed_out) {
 			// A competing waiter can claim the newly completed request after the first scan.
@@ -3221,7 +3450,8 @@ int KYTY_SYSV_ABI KernelAioWaitRequests(int32_t* ids, int32_t num, int32_t* stat
 				return LibKernel::KERNEL_ERROR_ETIMEDOUT;
 			}
 		}
-		Common::Thread::SleepMicro(10);
+		KernelAioPool::Instance().WaitUntil([&] { return collect_states(false); },
+		                                    usec != nullptr ? &deadline : nullptr);
 	}
 }
 
@@ -3303,6 +3533,15 @@ LIB_DEFINE(InitCoredump_1) {
 	LIB_FUNC("8zLSfEfW5AU", Coredump::sceCoredumpRegisterCoredumpHandler);
 	LIB_FUNC("fFkhOgztiCA", Coredump::sceCoredumpUnregisterCoredumpHandler);
 	LIB_FUNC("Uxqkdta7wEg", Coredump::sceCoredumpSetUserDataType);
+	LIB_FUNC("Dbbkj6YHWdo", Coredump::sceCoredumpWriteUserData);
+	LIB_FUNC("+YX0z-GUSNw", Coredump::sceCoredumpAttachMemoryRegion);
+	LIB_FUNC("MEJ7tc7ThwM", Coredump::sceCoredumpAttachMemoryRegionAsUserFile);
+	LIB_FUNC("5nc2gdLNsok", Coredump::sceCoredumpAttachUserFile);
+	LIB_FUNC("DoKHmUw1yiQ", Coredump::sceCoredumpAttachUserMemoryFile);
+	LIB_FUNC("dei8oUx6DbU", Coredump::sceCoredumpDebugTextOut);
+	LIB_FUNC("32KQRUK13kI", Coredump::sceCoredumpDebugTriggerCoredump);
+	LIB_FUNC("kK0DUW1Ukgc", Coredump::sceCoredumpGetStopInfoCpu);
+	LIB_FUNC("Jrs7UUkGOFo", Coredump::sceCoredumpGetStopInfoGpu);
 }
 
 } // namespace Coredump
@@ -3329,6 +3568,7 @@ LIB_DEFINE(InitLibKernel_1_FS) {
 	LIB_FUNC("1-LFLmRFxxM", FileSystem::KernelMkdir);
 	LIB_FUNC("naInUjYt3so", FileSystem::KernelRmdir);
 	LIB_FUNC("fgIsQ10xYVA", FileSystem::KernelChmod);
+	LIB_FUNC("UtszJWHrDcA", KernelFchmod);
 	LIB_FUNC("0Cq8ipKr9n0", FileSystem::KernelUtimes);
 	LIB_FUNC("uWyW3v98sU4", FileSystem::KernelCheckReachability);
 }
@@ -3638,8 +3878,14 @@ LIB_DEFINE(InitLibKernel_1) {
 	LIB_FUNC("Xjoosiw+XPI", LibKernel::KernelUuidCreate);
 	LIB_FUNC_IN("OpenPsId", "DLORcroUqbc", LibKernel::KernelGetOpenPsId);
 	LIB_FUNC("zE-wXIZjLoM", LibKernel::KernelDebugRaiseExceptionOnReleaseMode);
+	LIB_FUNC("-YTW+qXc3CQ", KernelInternalMemoryGetModuleSegmentInfo);
+	LIB_FUNC("VADc3MNQ3cM", KernelSignal);
 	LIB_FUNC("Hc4CaR6JBL0", Posix::KernelSyncOnAddressWait);
 	LIB_FUNC_IN("libkernel_sync_on_address", "Hc4CaR6JBL0", Posix::KernelSyncOnAddressWait);
+	LIB_FUNC("dFym5b41JLU", Posix::KernelSyncOnAddressWait8);
+	LIB_FUNC_IN("libkernel_sync_on_address", "dFym5b41JLU", Posix::KernelSyncOnAddressWait8);
+	LIB_FUNC("XgVs4jRehcY", Posix::KernelSyncOnAddressWait16);
+	LIB_FUNC_IN("libkernel_sync_on_address", "XgVs4jRehcY", Posix::KernelSyncOnAddressWait16);
 	LIB_FUNC("B2n8aDorSH4", Posix::KernelSyncOnAddressWait32);
 	LIB_FUNC("PZQhiiLXRFs", Posix::KernelSyncOnAddressWait64);
 	LIB_FUNC("q2y-wDIVWZA", Posix::KernelSyncOnAddressWake);

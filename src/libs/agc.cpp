@@ -315,6 +315,8 @@ struct Label {
 	uint64_t          m_reserved[3];
 };
 
+static std::atomic<uint32_t> g_agc_init_version {GRAPHICS_REGISTER_DEFAULTS_FALLBACK_VERSION};
+
 int KYTY_SYSV_ABI AgcInit(uint32_t* state, uint32_t ver) {
 	PRINT_NAME();
 
@@ -326,7 +328,61 @@ int KYTY_SYSV_ABI AgcInit(uint32_t* state, uint32_t ver) {
 		LOGF_COLOR(Log::Color::Red, "\t unsupported version %u\n", ver);
 	}
 
+	g_agc_init_version.store(normalize_register_defaults_version(ver), std::memory_order_relaxed);
 	printf("version = %u\n", ver);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcGetRegisterDefaultRange(uint32_t* dst, uint32_t first_reg, uint32_t end_reg,
+                                             uint32_t space) {
+	PRINT_NAME();
+
+	if (dst == nullptr || first_reg >= end_reg) {
+		return OK;
+	}
+
+	const uint32_t count = end_reg - first_reg;
+	std::fill_n(dst, count, 0u);
+
+	const auto* compact = g_agc_public_reg_defaults_by_version[g_agc_init_version.load(
+	    std::memory_order_relaxed)];
+	if (compact == nullptr) {
+		return OK;
+	}
+
+	const ShaderRegister* regs      = nullptr;
+	uint32_t              reg_count = 0;
+	switch (space) {
+		case 0:
+			regs      = compact->tbl0_regs;
+			reg_count = compact->tbl0_register_count;
+			break;
+		case 1:
+			regs      = compact->tbl1_regs;
+			reg_count = compact->tbl1_register_count;
+			break;
+		case 2:
+			regs      = compact->tbl2_regs;
+			reg_count = compact->tbl2_register_count;
+			break;
+		case 3:
+			regs      = compact->tbl3_regs;
+			reg_count = compact->tbl3_register_count;
+			break;
+		default: return OK;
+	}
+
+	if (regs == nullptr) {
+		return OK;
+	}
+
+	for (uint32_t i = 0; i < reg_count; i++) {
+		const uint32_t offset = regs[i].offset & 0x0fffffffu;
+		if (offset >= first_reg && offset < end_reg) {
+			dst[offset - first_reg] = regs[i].value;
+		}
+	}
 
 	return OK;
 }
@@ -1424,6 +1480,119 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shade
 		set_identity_interpolant_registers(regs, ps->num_input_semantics);
 	}
 
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcCreateInterpolantMappingCompact(ShaderRegister* regs, const Shader* gs,
+                                                     const Shader* ps) {
+	PRINT_NAME();
+
+	EXIT_NOT_IMPLEMENTED(regs == nullptr);
+	if (ps == nullptr || ps->num_input_semantics == 0) {
+		return OK;
+	}
+	EXIT_NOT_IMPLEMENTED(ps->input_semantics == nullptr);
+	EXIT_NOT_IMPLEMENTED(gs == nullptr);
+	EXIT_NOT_IMPLEMENTED(gs->num_output_semantics != 0 && gs->output_semantics == nullptr);
+
+	for (uint32_t ps_index = 0; ps_index < ps->num_input_semantics; ps_index++) {
+		const auto& ps_semantic = ps->input_semantics[ps_index];
+		const auto* gs_semantic = find_interpolant_output_semantic(gs, ps_semantic.semantic);
+		const auto  ps_word     = shader_semantic_word(ps_semantic);
+
+		auto value =
+		    ((ps_word & 0x00300000u) != 0 ? create_interpolant_f16_value(ps_word, gs_semantic)
+		                                  : create_interpolant_non_f16_value(ps_word, gs_semantic));
+		value = (gs_semantic == nullptr ? create_interpolant_default_value(value, ps_word)
+		                                : create_interpolant_mapping_value(
+		                                      value, ps_word, shader_semantic_word(*gs_semantic)));
+
+		set_interpolant_register(regs, ps_index, value);
+	}
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcCreateInterpolantMapping2Compact(ShaderRegister* regs, const Shader* gs,
+                                                      const Shader* ps) {
+	PRINT_NAME();
+
+	EXIT_NOT_IMPLEMENTED(regs == nullptr);
+	if (ps == nullptr || ps->num_input_semantics == 0) {
+		return OK;
+	}
+	EXIT_NOT_IMPLEMENTED(ps->input_semantics == nullptr);
+	EXIT_NOT_IMPLEMENTED(gs == nullptr);
+	EXIT_NOT_IMPLEMENTED(gs->num_output_semantics != 0 && gs->output_semantics == nullptr);
+
+	for (uint32_t i = 0; i < ps->num_input_semantics; i++) {
+		const auto source     = shader_semantic_word(ps->input_semantics[i]);
+		auto       mask_index = static_cast<uint32_t>(gs->num_output_semantics);
+
+		for (uint32_t j = 0; j < gs->num_output_semantics; j++) {
+			if (gs->output_semantics[j].semantic == static_cast<uint8_t>(source)) {
+				mask_index = j;
+				break;
+			}
+		}
+
+		const bool has_mask = mask_index < gs->num_output_semantics;
+		const auto mask = has_mask ? shader_semantic_word(gs->output_semantics[mask_index]) : 0u;
+		const auto mode = (source >> 20u) & 0x3u;
+		auto       flags = 0u;
+
+		if (mode == 0) {
+			flags = (((source >> 24u) & 0x1u) | (has_mask ? 0u : 1u)) << 5u;
+			flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+		} else {
+			flags = ((source << 4u) & 0x03000000u) + 0x80000u;
+
+			if (mode == 2) {
+				flags &= 0xffefffdfu;
+				flags |= has_mask ? ((~(mask & source) >> 16u) & 0x20u) : 0x20u;
+				flags = apply_interpolant_two_bit_field(flags, source >> 30u, 8u);
+				flags = apply_interpolant_two_bit_field(flags, source >> 30u, 21u);
+			} else {
+				if (has_mask) {
+					const auto masked = mask & source;
+					flags             = (flags & 0xffffffdfu) | ((masked >> 15u) & 0x20u);
+					flags ^= 0x20u;
+					flags = (flags & 0xffefffffu) | ((~masked >> 1u) & 0x100000u);
+					flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+				} else {
+					flags |= 0x100020u;
+					flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+				}
+				flags = apply_interpolant_two_bit_field(flags, source >> 30u, 21u);
+			}
+		}
+
+		flags =
+		    has_mask ? apply_interpolant_final_mask(flags, source, mask) : (flags & 0xfffffbe0u);
+		set_interpolant_register(regs, i, flags);
+	}
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcGetPsIndexFormatFlag(uint32_t* out_flags, const Shader* ps) {
+	PRINT_NAME();
+
+	if (out_flags == nullptr) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	uint32_t flags = 0;
+	if (ps != nullptr && ps->cx_registers != nullptr) {
+		for (uint32_t i = 0; i < ps->num_cx_registers; i++) {
+			if ((ps->cx_registers[i].offset & 0x0fffffffu) == Pm4::SPI_SHADER_IDX_FORMAT &&
+			    (ps->cx_registers[i].value & 0xfu) == 2u) {
+				flags = 8u;
+				break;
+			}
+		}
+	}
+	*out_flags = flags;
 	return OK;
 }
 
@@ -4420,6 +4589,439 @@ uint32_t* KYTY_SYSV_ABI AgcAcbWaitUntilSafeForRendering(CommandBuffer* buf,
 	return wait_until_safe_for_rendering(buf, video_out_handle, display_buffer_index, 0u);
 }
 
+static std::atomic<int>      g_agc_feature_toggle {0};
+static std::atomic<uint32_t> g_agc_debug_flags {0};
+static std::mutex            g_agc_label_heap_mutex;
+static uint8_t*              g_agc_label_heap_base = nullptr;
+static uint64_t              g_agc_label_heap_size = 0;
+
+static constexpr int AGC_ERROR_INVALID_ALIGNMENT  = static_cast<int>(0x8a6c0002u);
+static constexpr int AGC_ERROR_OUT_OF_RANGE       = static_cast<int>(0x8a6c000bu);
+static constexpr int AGC_ERROR_ALREADY_INIT_LABEL = static_cast<int>(0x8a6c0048u);
+static constexpr int AGC_ERROR_UNINIT_LABEL       = static_cast<int>(0x8a6c0049u);
+
+int KYTY_SYSV_ABI AgcSetFeatureToggle(int enable) {
+	PRINT_NAME();
+	g_agc_feature_toggle.store(enable, std::memory_order_relaxed);
+	return OK;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcCbMemPrefetch(CommandBuffer* buf, const volatile void* addr,
+                                         uint16_t size) {
+	PRINT_NAME();
+	if (buf == nullptr) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(4);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+	cmd[0]           = KYTY_PM4(4, Pm4::IT_MEM_PREFETCH, 0u);
+	cmd[1]           = static_cast<uint32_t>(vaddr) & ~0xfu;
+	cmd[2]           = static_cast<uint32_t>(vaddr >> 32u);
+	cmd[3]           = static_cast<uint32_t>(size);
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbAtomicMem(CommandBuffer* buf, uint8_t engine, uint8_t op,
+                                        uint8_t cmd_mode, uint8_t cache_policy,
+                                        volatile void* addr, uint64_t src_data, uint64_t cmp_data,
+                                        uint32_t poll_cycles) {
+	PRINT_NAME();
+	if (buf == nullptr) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(9);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+	cmd[0]           = KYTY_PM4(9, Pm4::IT_ATOMIC_MEM, 0u);
+	cmd[1]           = ((static_cast<uint32_t>(engine) & 0x3u) << 30u) |
+	                   ((static_cast<uint32_t>(cache_policy) & 0x3u) << 25u) |
+	                   ((static_cast<uint32_t>(cmd_mode) & 0xfu) << 8u) |
+	                   (static_cast<uint32_t>(op) & 0x7fu);
+	cmd[2] = static_cast<uint32_t>(vaddr);
+	cmd[3] = static_cast<uint32_t>(vaddr >> 32u);
+	cmd[4] = static_cast<uint32_t>(src_data);
+	cmd[5] = static_cast<uint32_t>(src_data >> 32u);
+	cmd[6] = static_cast<uint32_t>(cmp_data);
+	cmd[7] = static_cast<uint32_t>(cmp_data >> 32u);
+	cmd[8] = std::min(poll_cycles >> 6u, 0xfffu);
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbAtomicMem(CommandBuffer* buf, uint8_t op, uint8_t cmd_mode,
+                                        volatile void* addr, uint8_t cache_policy,
+                                        uint64_t src_data, uint64_t cmp_data,
+                                        uint32_t poll_cycles) {
+	PRINT_NAME();
+	if (buf == nullptr) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(9);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+	cmd[0]           = KYTY_PM4(9, Pm4::IT_ATOMIC_MEM, 0u);
+	cmd[1]           = ((static_cast<uint32_t>(cache_policy) & 0x3u) << 25u) |
+	                   ((static_cast<uint32_t>(cmd_mode) & 0xfu) << 8u) |
+	                   (static_cast<uint32_t>(op) & 0x7fu);
+	cmd[2] = static_cast<uint32_t>(vaddr);
+	cmd[3] = static_cast<uint32_t>(vaddr >> 32u);
+	cmd[4] = static_cast<uint32_t>(src_data);
+	cmd[5] = static_cast<uint32_t>(src_data >> 32u);
+	cmd[6] = static_cast<uint32_t>(cmp_data);
+	cmd[7] = static_cast<uint32_t>(cmp_data >> 32u);
+	cmd[8] = std::min(poll_cycles >> 6u, 0xfffu);
+	return cmd;
+}
+
+static uint32_t* emit_atomic_gds(CommandBuffer* buf, uint32_t engine_bits, uint32_t op,
+                                 uint32_t cmd_mode, uint32_t append_cmp, uint32_t oa_index,
+                                 uint16_t gds_offset, uint16_t alloc_size, uint32_t gws,
+                                 uint32_t wave_id, uint64_t src_data, uint64_t cmp_data) {
+	if (buf == nullptr) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(11);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const uint32_t read32_bit =
+	    (((op & 0x20u) == 0u) && ((cmd_mode ^ 1u) == 0u)) ? (1u << 17u) : 0u;
+	cmd[0]  = KYTY_PM4(11, Pm4::IT_ATOMIC_GDS, 0u);
+	cmd[1]  = engine_bits | (op & 0xffu) | ((op << 7u) & 0x10000u) | read32_bit |
+	          ((op & 0x20u) << 13u) | ((op & 0x40u) << 14u);
+	cmd[2]  = (oa_index & 0x3fu) | ((append_cmp & 0x1u) << 8u);
+	cmd[3]  = static_cast<uint32_t>(gds_offset);
+	cmd[4]  = static_cast<uint32_t>(alloc_size);
+	cmd[5]  = gws & 0x00ff00ffu;
+	cmd[6]  = wave_id;
+	cmd[7]  = static_cast<uint32_t>(src_data);
+	cmd[8]  = static_cast<uint32_t>(src_data >> 32u);
+	cmd[9]  = static_cast<uint32_t>(cmp_data);
+	cmd[10] = static_cast<uint32_t>(cmp_data >> 32u);
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbAtomicGds(CommandBuffer* buf, uint32_t op, uint32_t cmd_mode,
+                                        uint32_t append_cmp, uint32_t oa_index,
+                                        uint16_t gds_offset, uint16_t alloc_size, uint32_t gws,
+                                        uint32_t wave_id, uint64_t src_data, uint64_t cmp_data) {
+	PRINT_NAME();
+	return emit_atomic_gds(buf, 0u, op, cmd_mode, append_cmp, oa_index, gds_offset, alloc_size,
+	                       gws, wave_id, src_data, cmp_data);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbAtomicGds(CommandBuffer* buf, uint8_t engine, uint32_t op,
+                                        uint32_t cmd_mode, uint32_t append_cmp, uint32_t oa_index,
+                                        uint16_t gds_offset, uint16_t alloc_size, uint32_t gws,
+                                        uint32_t wave_id, uint64_t src_data, uint64_t cmp_data) {
+	PRINT_NAME();
+	return emit_atomic_gds(buf, (static_cast<uint32_t>(engine) & 0x3u) << 30u, op, cmd_mode,
+	                       append_cmp, oa_index, gds_offset, alloc_size, gws, wave_id, src_data,
+	                       cmp_data);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbFillBuffer16(CommandBuffer* buf, void* dst, const uint32_t value[4],
+                                           uint64_t size_in_bytes) {
+	PRINT_NAME();
+	if (buf == nullptr || value == nullptr) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(9);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(dst);
+	cmd[0]           = KYTY_PM4(9, Pm4::IT_NOP, Pm4::R_FILL_BUFFER_16);
+	cmd[1]           = static_cast<uint32_t>(vaddr);
+	cmd[2]           = static_cast<uint32_t>(vaddr >> 32u);
+	cmd[3]           = static_cast<uint32_t>(size_in_bytes);
+	cmd[4]           = static_cast<uint32_t>(size_in_bytes >> 32u);
+	cmd[5]           = value[0];
+	cmd[6]           = value[1];
+	cmd[7]           = value[2];
+	cmd[8]           = value[3];
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbCondWrite(CommandBuffer* buf, uint8_t compare_func,
+                                        uint8_t write_space, volatile void* write_addr,
+                                        uint32_t write_data, const volatile void* poll_addr,
+                                        uint32_t reference, uint32_t mask) {
+	PRINT_NAME();
+	if (buf == nullptr) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(9);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	const auto poll_vaddr  = reinterpret_cast<uint64_t>(poll_addr);
+	const auto write_vaddr = reinterpret_cast<uint64_t>(write_addr);
+	cmd[0]                 = KYTY_PM4(9, Pm4::IT_COND_WRITE, 0u);
+	cmd[1]                 = 0x10u | (static_cast<uint32_t>(compare_func) & 0x7u) |
+	                         ((static_cast<uint32_t>(write_space) & 0x3u) << 8u);
+	cmd[2] = static_cast<uint32_t>(poll_vaddr);
+	cmd[3] = static_cast<uint32_t>(poll_vaddr >> 32u);
+	cmd[4] = reference;
+	cmd[5] = mask;
+	cmd[6] = static_cast<uint32_t>(write_vaddr);
+	cmd[7] = static_cast<uint32_t>(write_vaddr >> 32u);
+	cmd[8] = write_data;
+	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbCondWriteGetSize() {
+	return 0x24u;
+}
+
+static uint32_t* push_marker_sized(CommandBuffer* buf, const char* str, uint32_t max_size) {
+	if (buf == nullptr) {
+		return nullptr;
+	}
+	size_t copy_len = 0;
+	if (str != nullptr && max_size > 0) {
+		while (copy_len < max_size && str[copy_len] != '\0') {
+			copy_len++;
+		}
+	}
+	const auto total_bytes    = copy_len + 1;
+	const auto payload_dwords = static_cast<uint32_t>((total_bytes + 3) / 4);
+	const auto packet_dwords  = 1u + (payload_dwords == 0 ? 1u : payload_dwords);
+	auto*      cmd            = buf->AllocateDW(packet_dwords);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	cmd[0] = KYTY_PM4(packet_dwords, Pm4::IT_NOP, Pm4::R_PUSH_MARKER);
+	std::memset(cmd + 1, 0, static_cast<size_t>(packet_dwords - 1) * sizeof(uint32_t));
+	if (copy_len > 0) {
+		std::memcpy(cmd + 1, str, copy_len);
+	}
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbSetMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                             uint32_t /*color*/) {
+	return push_marker_sized(buf, str, size);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbPushMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                              uint32_t /*color*/) {
+	return push_marker_sized(buf, str, size);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbPushMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                              uint32_t /*color*/) {
+	return push_marker_sized(buf, str, size);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSetMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                             uint32_t /*color*/) {
+	return push_marker_sized(buf, str, size);
+}
+
+static uint32_t* emit_signal_event(CommandBuffer* buf, uint32_t event_id) {
+	if (buf == nullptr || event_id == 0 || event_id >= 32u) {
+		return nullptr;
+	}
+	auto* cmd = buf->AllocateDW(9);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+	std::fill_n(cmd, 9, 0u);
+	cmd[0] = KYTY_PM4(9, Pm4::IT_NOP, Pm4::R_ZERO);
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbSignalEvent(CommandBuffer* buf, uint32_t event_id) {
+	PRINT_NAME();
+	return emit_signal_event(buf, event_id);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSignalEvent(CommandBuffer* buf, uint32_t event_id) {
+	PRINT_NAME();
+	return emit_signal_event(buf, event_id);
+}
+
+uint64_t KYTY_SYSV_ABI AgcGetSize16() {
+	return 0x10u;
+}
+
+uint64_t KYTY_SYSV_ABI AgcGetSize32() {
+	return 0x20u;
+}
+
+uint64_t KYTY_SYSV_ABI AgcGetContextStateSizeByMode(uint32_t mode) {
+	if (mode == 0u) {
+		return 0x10u;
+	}
+	if (mode == 1u) {
+		return 0x120u;
+	}
+	return 0u;
+}
+
+static int init_label_heap_common(void* base, uint64_t size, bool enforce_1gb_cap) {
+	std::lock_guard lock(g_agc_label_heap_mutex);
+	if (g_agc_label_heap_size != 0) {
+		return AGC_ERROR_ALREADY_INIT_LABEL;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(base);
+	if (size == 0 || (size & 0x3fffull) != 0) {
+		return AGC_ERROR_INVALID_ALIGNMENT;
+	}
+	if (enforce_1gb_cap && size > 0x40000000ull) {
+		return AGC_ERROR_OUT_OF_RANGE;
+	}
+	if (vaddr == 0 || (vaddr & 0x3fffull) != 0) {
+		return AGC_ERROR_INVALID_ALIGNMENT;
+	}
+	std::memset(base, 0, static_cast<size_t>(size));
+	g_agc_label_heap_base = static_cast<uint8_t*>(base);
+	g_agc_label_heap_size = size;
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcInitLabelHeap(void* base, uint64_t size) {
+	PRINT_NAME();
+	return init_label_heap_common(base, size, false);
+}
+
+int KYTY_SYSV_ABI AgcInitLabelHeap2(void* base, uint64_t size) {
+	PRINT_NAME();
+	return init_label_heap_common(base, size, true);
+}
+
+int KYTY_SYSV_ABI AgcGetLabelAddress(uint32_t index, void** out_addr) {
+	PRINT_NAME();
+	if (out_addr == nullptr) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	std::lock_guard lock(g_agc_label_heap_mutex);
+	if (g_agc_label_heap_size == 0 || g_agc_label_heap_base == nullptr) {
+		return AGC_ERROR_UNINIT_LABEL;
+	}
+	const uint64_t byte_offset = static_cast<uint64_t>(index) * 32ull;
+	if (byte_offset + 32ull > g_agc_label_heap_size) {
+		return AGC_ERROR_OUT_OF_RANGE;
+	}
+	*out_addr = g_agc_label_heap_base + byte_offset;
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcSetDebugFlags(uint32_t flags) {
+	PRINT_NAME();
+	g_agc_debug_flags.store(flags, std::memory_order_relaxed);
+	return OK;
+}
+
+uint32_t KYTY_SYSV_ABI AgcGetDebugFlags() {
+	PRINT_NAME();
+	return g_agc_debug_flags.load(std::memory_order_relaxed);
+}
+
+int KYTY_SYSV_ABI AgcBranchPatchSetCompareAddress(uint32_t*                cmd,
+                                                  const volatile uint64_t* compare_addr) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_INDIRECT_BUFFER) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(compare_addr);
+	cmd[2]           = (cmd[2] & 0x7u) | (static_cast<uint32_t>(vaddr) & ~0x7u);
+	cmd[3]           = static_cast<uint32_t>(vaddr >> 32u);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcBranchPatchSetElseTarget_0100(uint32_t*                cmd,
+                                                   const volatile uint32_t* target,
+                                                   uint32_t                 size_in_dwords) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_INDIRECT_BUFFER) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(target);
+	cmd[11]          = (cmd[11] & 0x3u) | (static_cast<uint32_t>(vaddr) & ~0x3u);
+	cmd[12]          = static_cast<uint32_t>(vaddr >> 32u);
+	cmd[13]          = (cmd[13] & 0xfff00000u) | (size_in_dwords & 0xfffffu);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcBranchPatchSetElseTarget(uint32_t* cmd, uint8_t cache_policy,
+                                              const volatile uint32_t* target,
+                                              uint32_t                 size_in_dwords) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_INDIRECT_BUFFER) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(target);
+	cmd[11]          = (cmd[11] & 0x3u) | (static_cast<uint32_t>(vaddr) & ~0x3u);
+	cmd[12]          = static_cast<uint32_t>(vaddr >> 32u);
+	cmd[13]          = (cmd[13] & 0xcff00000u) |
+	                   ((static_cast<uint32_t>(cache_policy) & 0x3u) << 28u) |
+	                   (size_in_dwords & 0xfffffu);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcReleaseMemPatchSetGcrCntl(uint32_t* cmd, uint16_t gcr_cntl) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_RELEASE_MEM) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	cmd[1] = (cmd[1] & 0xff000fffu) | ((static_cast<uint32_t>(gcr_cntl) & 0xfffu) << 12u);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcReleaseMemPatchSetAction(uint32_t* cmd, uint8_t action) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_RELEASE_MEM) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	const uint32_t index = (action >= 0x2fu) ? 6u : 5u;
+	cmd[1] = (cmd[1] & 0xfffff0c0u) | (static_cast<uint32_t>(action) & 0x3fu) | (index << 8u);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcWriteDataPatchSetCachePolicy(uint32_t* cmd, uint8_t cache_policy) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_WRITE_DATA) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	cmd[1] = (cmd[1] & 0xf9ffffffu) | ((static_cast<uint32_t>(cache_policy) & 0x3u) << 25u);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcWriteDataPatchSetDst(uint32_t* cmd, uint8_t dst) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_WRITE_DATA) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	const uint32_t d = static_cast<uint32_t>(dst);
+	cmd[1]           = (cmd[1] & 0x3ffff0ffu) | (((d << 7u) | (d << 30u)) & 0x40000f00u);
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcWriteDataPatchSetDstLow(uint32_t* cmd, uint8_t dst) {
+	PRINT_NAME();
+	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+	if (((cmd[0] >> 8u) & 0xffu) != Pm4::IT_WRITE_DATA) {
+		return AGC_ERROR_INVALID_PACKET;
+	}
+	cmd[1] = (cmd[1] & 0xfffff0ffu) | ((static_cast<uint32_t>(dst) & 0xfu) << 8u);
+	return OK;
+}
+
 } // namespace Agc
 
 namespace AgcDriver {
@@ -4743,6 +5345,21 @@ int KYTY_SYSV_ABI AgcDriverRegisterDefaultOwner() {
 	PRINT_NAME();
 
 	return static_cast<int>(0x8a6c9018u);
+}
+
+int KYTY_SYSV_ABI AgcDriverNoopOk() {
+	PRINT_NAME();
+	return OK;
+}
+
+int KYTY_SYSV_ABI AgcDriverReturnOne() {
+	PRINT_NAME();
+	return 1;
+}
+
+int KYTY_SYSV_ABI AgcDriverReturnUnsupported1000() {
+	PRINT_NAME();
+	return static_cast<int>(0x8a6c1000u);
 }
 
 } // namespace AgcDriver

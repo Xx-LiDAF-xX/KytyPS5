@@ -1544,6 +1544,17 @@ void RuntimeLinker::Resolve(const std::string& name, SymbolType type, Program* p
 	EXIT_IF(l == nullptr || m == nullptr);
 
 	auto find = [&](const SymbolResolve& key) {
+		if (key.library == "libSceNpCppWebApi") {
+			for (auto* p: m_programs) {
+				if (const auto* rec = p->export_symbols->Find(key); rec != nullptr) {
+					*out_info = *rec;
+					if (bind_self != nullptr) {
+						*bind_self = (p == program);
+					}
+					return true;
+				}
+			}
+		}
 		if (const auto* rec = m_symbols->Find(key); rec != nullptr) {
 			*out_info = *rec;
 			return true;

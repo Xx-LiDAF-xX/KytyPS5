@@ -237,10 +237,20 @@ static int KYTY_SYSV_ABI PlayerInvitationDialogGetResult(PlayerInvitationDialogR
 	return OK;
 }
 
+static int KYTY_SYSV_ABI PlayerInvitationDialogClose() {
+	PRINT_NAME();
+	if (g_player_invitation_status == COMMON_DIALOG_STATUS_NONE) {
+		return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	g_player_invitation_status = COMMON_DIALOG_STATUS_FINISHED;
+	return OK;
+}
+
 LIB_DEFINE(InitDialog_1_PlayerInvitationDialog) {
 	LIB_FUNC("JDwx3Bl4bB4", PlayerInvitationDialogInitialize);
 	LIB_FUNC("gDm5a6GSE94", PlayerInvitationDialogTerminate);
 	LIB_FUNC("rKPTlHwGa4k", PlayerInvitationDialogOpen);
+	LIB_FUNC("Zo52g0A1XDw", PlayerInvitationDialogClose);
 	LIB_FUNC("t260bA5N4uA", PlayerInvitationDialogGetStatus);
 	LIB_FUNC("kFhuwHrIUqs", PlayerInvitationDialogUpdateStatus);
 	LIB_FUNC("AhqlQ8cngrk", PlayerInvitationDialogGetResult);
@@ -413,6 +423,91 @@ LIB_DEFINE(InitDialog_1_CdlgPlayerReview) {
 
 } // namespace LibCdlgPlayerReview
 
+namespace LibPlayGoDialog {
+
+LIB_NAME("PlayGoDialog", "PlayGoDialog");
+
+struct PlayGoDialogResult {
+	int32_t mode;
+	int32_t result;
+	uint8_t reserved[32];
+};
+
+static_assert(sizeof(PlayGoDialogResult) == 40 && offsetof(PlayGoDialogResult, result) == 4);
+
+static int g_playgo_dialog_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE;
+
+static int KYTY_SYSV_ABI PlayGoDialogInitialize() {
+	PRINT_NAME();
+	if (g_playgo_dialog_status != LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+	}
+	g_playgo_dialog_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_INITIALIZED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayGoDialogTerminate() {
+	PRINT_NAME();
+	if (g_playgo_dialog_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	g_playgo_dialog_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayGoDialogOpen(const void* param) {
+	PRINT_NAME();
+	if (g_playgo_dialog_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (param == nullptr) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	g_playgo_dialog_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayGoDialogClose() {
+	PRINT_NAME();
+	if (g_playgo_dialog_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	g_playgo_dialog_status = LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PlayGoDialogUpdateStatus() {
+	PRINT_NAME();
+	return g_playgo_dialog_status;
+}
+
+static int KYTY_SYSV_ABI PlayGoDialogGetResult(PlayGoDialogResult* result) {
+	PRINT_NAME();
+	if (g_playgo_dialog_status == LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_NONE) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+	}
+	if (result == nullptr) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_ARG_NULL;
+	}
+	if (g_playgo_dialog_status != LibPlayerInvitationDialog::COMMON_DIALOG_STATUS_FINISHED) {
+		return LibPlayerInvitationDialog::COMMON_DIALOG_ERROR_NOT_FINISHED;
+	}
+	std::memset(result, 0, sizeof(*result));
+	result->result = OK;
+	return OK;
+}
+
+LIB_DEFINE(InitDialog_1_PlayGoDialog) {
+	LIB_FUNC("fECamTJKpsM", PlayGoDialogInitialize);
+	LIB_FUNC("okgIGdr5Iz0", PlayGoDialogTerminate);
+	LIB_FUNC("kHd72ukqbxw", PlayGoDialogOpen);
+	LIB_FUNC("fbigNQiZpm0", PlayGoDialogClose);
+	LIB_FUNC("Yb60K7BST48", PlayGoDialogUpdateStatus);
+	LIB_FUNC("wx9TDplJKB4", PlayGoDialogGetResult);
+}
+
+} // namespace LibPlayGoDialog
+
 LIB_DEFINE(InitDialog_1) {
 	LibCommonDialog::InitDialog_1_CommonDialog(s);
 	LibImeDialog::InitDialog_1_ImeDialog(s);
@@ -425,6 +520,7 @@ LIB_DEFINE(InitDialog_1) {
 	LibPlayerInvitationDialog::InitDialog_1_PlayerInvitationDialog(s);
 	LibCdlgG2P::InitDialog_1_CdlgG2P(s);
 	LibCdlgPlayerReview::InitDialog_1_CdlgPlayerReview(s);
+	LibPlayGoDialog::InitDialog_1_PlayGoDialog(s);
 }
 
 } // namespace Libs

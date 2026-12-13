@@ -187,6 +187,51 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("eWaWyFegzgQ", AgcRewindPatchSetRewindState); // sceAgcAsyncRewindPatchSetRewindState
 	LIB_FUNC("YUeqkyT7mEQ", AgcDcbSetFlip);
 	LIB_FUNC("ebixW91gpPw", AgcAcbSetFlip);
+
+	LIB_FUNC("-DtvmQ-tgEA", AgcSetFeatureToggle);
+	LIB_FUNC("0o3VDdtA6nM", AgcCbMemPrefetch);
+	LIB_FUNC("1-gUn1PI4Sw", AgcDcbAtomicMem);
+	LIB_FUNC("XKKuA6VkSRc", AgcAcbAtomicMem);
+	LIB_FUNC("gQkqkLttcpw", AgcAcbAtomicGds);
+	LIB_FUNC("zARR5aCmkoY", AgcDcbAtomicGds);
+	LIB_FUNC("6nths4DHNrs", AgcDcbFillBuffer16);
+	LIB_FUNC("7toV+elXqNM", AgcDcbCondWrite);
+	LIB_FUNC("FuVbkyKlf+s", AgcDcbCondWriteGetSize);
+	LIB_FUNC("8Kly1JrJUlw", AgcDcbSetMarkerSized);
+	LIB_FUNC("pxx-GoOSdw4", AgcDcbPushMarkerSized);
+	LIB_FUNC("BYcSvEsINWU", AgcAcbPushMarkerSized);
+	LIB_FUNC("N7M3+N-sBCw", AgcAcbSetMarkerSized);
+	LIB_FUNC("FcgdDM3MB+k", AgcDcbSignalEvent);
+	LIB_FUNC("FneFypEDRgY", AgcAcbSignalEvent);
+	LIB_FUNC("9S4noWrUI0s", AgcGetSize16);
+	LIB_FUNC("AFIh8SQkYlQ", AgcGetSize16);
+	LIB_FUNC("MMlmJAL7N5w", AgcGetSize16);
+	LIB_FUNC("P1CugZ99Uzc", AgcGetSize16);
+	LIB_FUNC("XN+Iuu7XsM8", AgcGetSize16);
+	LIB_FUNC("vLrBL8DQiz8", AgcGetSize16);
+	LIB_FUNC("yheJGN-ay+A", AgcGetSize16);
+	LIB_FUNC("F8NLhWvFemI", AgcGetSize32);
+	LIB_FUNC("zg6u-N6Otxs", AgcGetSize32);
+	LIB_FUNC("ms1xVoZ-Vwc", AgcGetContextStateSizeByMode);
+	LIB_FUNC("AAeX-U5-P3M", AgcGetRegisterDefaultRange);
+	LIB_FUNC("ICkECTBxrMw", AgcGetPsIndexFormatFlag);
+	LIB_FUNC("OQTgEXyihvA", AgcInitLabelHeap);
+	LIB_FUNC("v3G+IipShZs", AgcInitLabelHeap2);
+	LIB_FUNC("hFQ9pUxoLQ4", AgcGetLabelAddress);
+	LIB_FUNC("RTpj-tIlvZc", AgcSetDebugFlags);
+	LIB_FUNC("SwI6QxqwAC0", AgcGetDebugFlags);
+	LIB_FUNC("k0E7vkgqAuE", AgcCreateInterpolantMappingCompact);
+	LIB_FUNC("vieBRwlh1Lw", AgcCreateInterpolantMapping2Compact);
+	LIB_FUNC("GXBlM-ekzrI", AgcBranchPatchSetCompareAddress);
+	LIB_FUNC("QmfvaYpsOcI", AgcBranchPatchSetElseTarget_0100);
+	LIB_FUNC("rP5xLdOf26k", AgcBranchPatchSetElseTarget);
+	LIB_FUNC("J8YCgfKAMQs", AgcReleaseMemPatchSetGcrCntl);
+	LIB_FUNC("T9fjQIINoeE", AgcReleaseMemPatchSetAction);
+	LIB_FUNC("d4NZIlguzv0", AgcWriteDataPatchSetAddressOrOffset);
+	LIB_FUNC("eAy8eGNsCuU", AgcWriteDataPatchSetCachePolicy);
+	LIB_FUNC("y5K5tPktiL8", AgcWriteDataPatchSetCachePolicy);
+	LIB_FUNC("tmy-+rBpspY", AgcWriteDataPatchSetDst);
+	LIB_FUNC("EJBA4dbmvfg", AgcWriteDataPatchSetDstLow);
 }
 
 } // namespace Graphics::Agc
@@ -225,6 +270,26 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("pWLG7WOpVcw", Agc::AgcDriverUnregisterResource);
 	LIB_FUNC("3AyTaWcF-H8", Agc::AgcDriverRegisterWorkloadStream);
 	LIB_FUNC("n5ElQVYsU1A", Agc::AgcDriverUnregisterWorkloadStream);
+
+	LIB_FUNC("+TN0oRTBxJQ", AgcDriverNoopOk);
+	LIB_FUNC("qspAL8bgcBY", AgcDriverNoopOk);
+	LIB_FUNC("rJUyMrDdxJg", AgcDriverReturnOne);
+	LIB_FUNC("+iAOE3jCnkk", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("8F5j7U-Bq6s", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("FOwvmNlFLjM", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("ICaGtkEIXTk", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("SAfhzJPcjuk", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("WHIOMbb+iIU", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("chJWZcNSzjk", AgcDriverReturnUnsupported1000);
+	LIB_FUNC("5l3IfCFJxBs", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("JQc0956gCf0", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("NghWEUXp1qM", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("SCoAN5fYlUM", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("VOMSpd9+vxU", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("emP3ckeS2uo", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("ls4jfY576lw", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("mXn+K9E-wOA", AgcDriverRegisterDefaultOwner);
+	LIB_FUNC("rI9lNAXPMIw", AgcDriverRegisterDefaultOwner);
 }
 
 } // namespace Graphics::AgcDriver

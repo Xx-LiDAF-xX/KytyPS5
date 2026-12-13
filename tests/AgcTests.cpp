@@ -372,6 +372,51 @@ TEST(Agc, UnregisterWorkloadStreamAndNewExports) {
 	EXPECT_EQ(branch_patch_sdk100->vaddr, branch_patch_modern->vaddr);
 }
 
+TEST(Agc, AtomicMemCondWriteAndNewExports) {
+	EXPECT_EQ(Agc::AgcDcbAtomicMemGetSize(), 36u);
+	EXPECT_EQ(Agc::AgcAcbAtomicMemGetSize(), 36u);
+	EXPECT_EQ(Agc::AgcDcbCondWriteGetSize(), 36u);
+
+	uint64_t target = 10;
+	{
+		Packet<9> dcb;
+		auto* cmd = Agc::AgcDcbAtomicMem(dcb.Buf(), 0, 5, 0, 0, &target, 7, 0, 0);
+		EXPECT_EQ(cmd, dcb.dw.data());
+		EXPECT_EQ((dcb.dw[0] >> 8u) & 0xffu, static_cast<uint32_t>(Pm4::IT_ATOMIC_MEM));
+	}
+	{
+		Packet<9> acb;
+		auto* cmd = Agc::AgcAcbAtomicMem(acb.Buf(), 5, 0, &target, 0, 7, 0, 0);
+		EXPECT_EQ(cmd, acb.dw.data());
+		EXPECT_EQ((acb.dw[0] >> 8u) & 0xffu, static_cast<uint32_t>(Pm4::IT_ATOMIC_MEM));
+	}
+	{
+		Packet<9> dcb;
+		uint32_t  poll_val = 42;
+		uint32_t  out_val  = 0;
+		auto* cmd = Agc::AgcDcbCondWrite(dcb.Buf(), 3, 1, &out_val, 99, &poll_val, 42, 0xffffffffu);
+		EXPECT_EQ(cmd, dcb.dw.data());
+		EXPECT_EQ((dcb.dw[0] >> 8u) & 0xffu, static_cast<uint32_t>(Pm4::IT_COND_WRITE));
+	}
+	{
+		Packet<4> cb;
+		auto* cmd = Agc::AgcCbMemPrefetch(cb.Buf(), &target, 64);
+		EXPECT_EQ(cmd, cb.dw.data());
+		EXPECT_EQ((cb.dw[0] >> 8u) & 0xffu, static_cast<uint32_t>(Pm4::IT_MEM_PREFETCH));
+	}
+
+	EXPECT_NE(g_cp_op_func[Pm4::IT_ATOMIC_MEM], nullptr);
+	EXPECT_NE(g_cp_op_func[Pm4::IT_ATOMIC_GDS], nullptr);
+	EXPECT_NE(g_cp_op_func[Pm4::IT_COND_WRITE], nullptr);
+	EXPECT_NE(g_cp_op_func[Pm4::IT_MEM_PREFETCH], nullptr);
+	EXPECT_NE(g_cp_op_custom_func[Pm4::R_FILL_BUFFER_16], nullptr);
+
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	EXPECT_NE(symbols.Find({"AAeX-U5-P3M", "Agc", "Agc", Loader::SymbolType::Func}), nullptr);
+	EXPECT_NE(symbols.Find({"7toV+elXqNM", "Agc", "Agc", Loader::SymbolType::Func}), nullptr);
+}
+
 TEST(AgcDeathTest, DrawIndirectMultiNeedsABuffer) {
 	EXPECT_DEATH(Agc::AgcDcbDrawIndirectMulti(nullptr, 0, 0, 0, nullptr, 0, 0), "");
 }

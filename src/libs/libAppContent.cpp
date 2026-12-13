@@ -67,6 +67,13 @@ struct NpUnifiedEntitlementLabel {
 	char padding[3];
 };
 
+struct AppContentAddcontDownloadProgress {
+	uint64_t data_size;
+	uint64_t downloaded_size;
+};
+
+static_assert(sizeof(AppContentAddcontDownloadProgress) == 16);
+
 static bool TryGetTitleIdFromContentId(std::string* title_id) {
 	std::string content_id;
 	if (!Loader::SystemContentParamSfoGetString("CONTENT_ID", &content_id) || content_id.empty()) {
@@ -281,6 +288,44 @@ int KYTY_SYSV_ABI AppContentAddcontUnmount(const AppContentMountPoint* mount_poi
 	return OK;
 }
 
+int KYTY_SYSV_ABI AppContentGetAddcontDownloadProgress(
+    uint32_t service_label, const NpUnifiedEntitlementLabel* entitlement_label,
+    AppContentAddcontDownloadProgress* progress) {
+	PRINT_NAME();
+	if (service_label != 0 || entitlement_label == nullptr || progress == nullptr) {
+		return APP_CONTENT_ERROR_PARAMETER;
+	}
+	progress->data_size       = 0;
+	progress->downloaded_size = 0;
+	return OK;
+}
+
+int KYTY_SYSV_ABI AppContentAddcontEnqueueDownload(
+    uint32_t service_label, const NpUnifiedEntitlementLabel* entitlement_label) {
+	PRINT_NAME();
+	if (service_label != 0 || entitlement_label == nullptr) {
+		return APP_CONTENT_ERROR_PARAMETER;
+	}
+	return APP_CONTENT_ERROR_NOT_FOUND;
+}
+
+int KYTY_SYSV_ABI AppContentDownloadDataFormat(const AppContentMountPoint* mount_point) {
+	PRINT_NAME();
+	if (mount_point == nullptr) {
+		return APP_CONTENT_ERROR_PARAMETER;
+	}
+	return OK;
+}
+
+int KYTY_SYSV_ABI AppContentAddcontDelete(uint32_t                         service_label,
+                                          const NpUnifiedEntitlementLabel* entitlement_label) {
+	PRINT_NAME();
+	if (service_label != 0 || entitlement_label == nullptr) {
+		return APP_CONTENT_ERROR_PARAMETER;
+	}
+	return OK;
+}
+
 } // namespace AppContent
 
 namespace LibAppContentTemporary {
@@ -343,6 +388,10 @@ LIB_DEFINE(InitAppContent_1) {
 	LIB_FUNC("VANhIWcqYak", AppContent::AppContentAddcontMount);
 	LIB_FUNC("3rHWaV-1KC4", AppContent::AppContentAddcontUnmount);
 	LIB_FUNC("Gl6w5i0JokY", AppContent::AppContentDownloadDataGetAvailableSpaceKb);
+	LIB_FUNC("5bvvbUSiFs4", AppContent::AppContentGetAddcontDownloadProgress);
+	LIB_FUNC("7gxh+5QubhY", AppContent::AppContentAddcontEnqueueDownload);
+	LIB_FUNC("CN7EbEV7MFU", AppContent::AppContentDownloadDataFormat);
+	LIB_FUNC("ZiATpP9gEkA", AppContent::AppContentAddcontDelete);
 	LibAppContentTemporary::InitAppContent_1_Temporary(s);
 }
 

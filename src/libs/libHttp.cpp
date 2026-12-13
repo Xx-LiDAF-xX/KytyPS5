@@ -434,6 +434,67 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 	return 0;
 }
 
+static int KYTY_SYSV_ABI HttpParseStatusLine(const char* status_line, size_t len, int32_t* major,
+                                             int32_t* minor, int32_t* code, const char** reason,
+                                             size_t* reason_len) {
+	PRINT_NAME();
+	if (status_line == nullptr || len < 12 || std::memcmp(status_line, "HTTP/", 5) != 0) {
+		return HTTP_ERROR_INVALID_VALUE;
+	}
+	size_t pos = 5;
+	auto parse_uint = [&](int32_t& out) -> bool {
+		if (pos >= len || std::isdigit(static_cast<unsigned char>(status_line[pos])) == 0) {
+			return false;
+		}
+		int32_t val = 0;
+		while (pos < len && std::isdigit(static_cast<unsigned char>(status_line[pos])) != 0) {
+			val = val * 10 + (status_line[pos] - '0');
+			++pos;
+		}
+		out = val;
+		return true;
+	};
+	int32_t maj = 0;
+	int32_t min = 0;
+	int32_t st  = 0;
+	if (!parse_uint(maj) || pos >= len || status_line[pos] != '.') {
+		return HTTP_ERROR_INVALID_VALUE;
+	}
+	++pos;
+	if (!parse_uint(min) || pos >= len || status_line[pos] != ' ') {
+		return HTTP_ERROR_INVALID_VALUE;
+	}
+	while (pos < len && status_line[pos] == ' ') {
+		++pos;
+	}
+	if (!parse_uint(st)) {
+		return HTTP_ERROR_INVALID_VALUE;
+	}
+	while (pos < len && status_line[pos] == ' ') {
+		++pos;
+	}
+	size_t rlen = len - pos;
+	while (rlen > 0 && (status_line[pos + rlen - 1] == '\r' || status_line[pos + rlen - 1] == '\n')) {
+		--rlen;
+	}
+	if (major != nullptr) {
+		*major = maj;
+	}
+	if (minor != nullptr) {
+		*minor = min;
+	}
+	if (code != nullptr) {
+		*code = st;
+	}
+	if (reason != nullptr) {
+		*reason = status_line + pos;
+	}
+	if (reason_len != nullptr) {
+		*reason_len = rlen;
+	}
+	return 0;
+}
+
 LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("A9cVMUtEp4Y", Http::HttpInit);
 	LIB_FUNC("Ik-KpLTlf7Q", Http::HttpTerm);
@@ -483,6 +544,7 @@ LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("IWalAn-guFs", LibHttp::HttpUriParse);
 	LIB_FUNC("YuOW3dDAKYc", LibHttp::HttpUriEscape);
 	LIB_FUNC("5LZA+KPISVA", LibHttp::HttpUriBuild);
+	LIB_FUNC("Qq8SfuJJJqE", LibHttp::HttpParseStatusLine);
 }
 
 } // namespace LibHttp

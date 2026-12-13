@@ -20,6 +20,8 @@ public:
 	[[nodiscard]] uint64_t Tell() const;
 	bool                   Seek(uint64_t offset);
 	void                   Read(void* data, uint32_t size, uint32_t* bytes_read);
+	void                   ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_read,
+	                              bool* out_error = nullptr) const;
 
 	// True when the last Read hit a genuine backend I/O/decode failure
 	// (distinct from EOF/short reads, which stay error-free for ZAR).

@@ -17,10 +17,12 @@ constexpr auto MakeRegisterNames() {
 		name = "<unknown>";
 	}
 
-	names[R_ZERO]          = "R_ZERO";
-	names[R_PUSH_MARKER]   = "R_PUSH_MARKER";
-	names[R_POP_MARKER]    = "R_POP_MARKER";
-	names[R_CONTEXT_STATE] = "R_CONTEXT_STATE";
+	names[R_ZERO]           = "R_ZERO";
+	names[R_PUSH_MARKER]    = "R_PUSH_MARKER";
+	names[R_POP_MARKER]     = "R_POP_MARKER";
+	names[R_CONTEXT_STATE]  = "R_CONTEXT_STATE";
+	names[R_PSSR]           = "R_PSSR";
+	names[R_FILL_BUFFER_16] = "R_FILL_BUFFER_16";
 	return names;
 }
 
@@ -36,6 +38,8 @@ constexpr auto MakeOpcodeNames() {
 	names[IT_INDEX_BUFFER_SIZE]         = "IT_INDEX_BUFFER_SIZE";
 	names[IT_DISPATCH_DIRECT]           = "IT_DISPATCH_DIRECT";
 	names[IT_DISPATCH_INDIRECT]         = "IT_DISPATCH_INDIRECT";
+	names[IT_ATOMIC_GDS]                = "IT_ATOMIC_GDS";
+	names[IT_ATOMIC_MEM]                = "IT_ATOMIC_MEM";
 	names[IT_SET_PREDICATION]           = "IT_SET_PREDICATION";
 	names[IT_COND_EXEC]                 = "IT_COND_EXEC";
 	names[IT_DRAW_INDIRECT]             = "IT_DRAW_INDIRECT";
@@ -57,11 +61,13 @@ constexpr auto MakeOpcodeNames() {
 	names[IT_CP_DMA]                    = "IT_CP_DMA";
 	names[IT_PFP_SYNC_ME]               = "IT_PFP_SYNC_ME";
 	names[IT_SURFACE_SYNC]              = "IT_SURFACE_SYNC";
+	names[IT_COND_WRITE]                = "IT_COND_WRITE";
 	names[IT_EVENT_WRITE]               = "IT_EVENT_WRITE";
 	names[IT_RELEASE_MEM]               = "IT_RELEASE_MEM";
 	names[IT_DMA_DATA]                  = "IT_DMA_DATA";
 	names[IT_ACQUIRE_MEM]               = "IT_ACQUIRE_MEM";
 	names[IT_REWIND]                    = "IT_REWIND";
+	names[IT_PRIME_UTCL2]               = "IT_PRIME_UTCL2";
 	names[IT_SET_SH_REG_INDIRECT]       = "IT_SET_SH_REG_INDIRECT";
 	names[IT_SET_UCONFIG_REG_INDIRECT]  = "IT_SET_UCONFIG_REG_INDIRECT";
 	names[IT_SET_CONFIG_REG]            = "IT_SET_CONFIG_REG";
@@ -73,6 +79,7 @@ constexpr auto MakeOpcodeNames() {
 	names[IT_DRAW_INDEX_MULTI_INST]     = "IT_DRAW_INDEX_MULTI_INST";
 	names[IT_DISPATCH_DRAW]             = "IT_DISPATCH_DRAW";
 	names[IT_GET_LOD_STATS]             = "IT_GET_LOD_STATS";
+	names[IT_MEM_PREFETCH]              = "IT_MEM_PREFETCH";
 	names[IT_WAIT_REG_MEM_64]           = "IT_WAIT_REG_MEM_64";
 	names[IT_SET_CONTEXT_REG_INDIRECT]  = "IT_SET_CONTEXT_REG_INDIRECT";
 	return names;

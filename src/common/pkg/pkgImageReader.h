@@ -12,12 +12,15 @@
 #include "common/pkg/ps5Package.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -80,11 +83,20 @@ private:
 	uint64_t                       m_evictionsAtOpen = 0;
 	ReaderStats                    m_stats;
 
-	// Read-ahead bookkeeping: the last end offset served per archive member.
-	std::mutex                            m_readAheadMutex;
+	// Read-ahead bookkeeping: the last end offset served per archive member,
+	// plus a bounded background prefetch worker that yields when multiple
+	// demand reads are actively competing for slower external storage.
+	std::mutex                             m_readAheadMutex;
+	std::condition_variable                m_prefetchCv;
 	std::unordered_map<uint64_t, uint64_t> m_cursors;
+	std::deque<size_t>                     m_prefetchQueue;
+	bool                                   m_stopPrefetch = false;
+	std::atomic<uint32_t>                  m_activeDemandReads {0};
+	std::thread                            m_prefetchWorker;
 
 	std::shared_ptr<const std::vector<uint8_t>> GetBlock(size_t index, bool readAhead = false);
+	void                                        SchedulePrefetch(size_t index);
+	void                                        PrefetchLoop();
 	void                                        Prefetch(size_t index);
 	void                                        PrintStats() const;
 };

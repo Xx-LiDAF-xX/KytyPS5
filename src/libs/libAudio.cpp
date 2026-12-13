@@ -159,6 +159,29 @@ static int32_t KYTY_SYSV_ABI AudioPropagationSystemGetRays(AudioPropagationHandl
 	return 0;
 }
 
+static int32_t KYTY_SYSV_ABI AudioPropagationPortalCreate(
+    AudioPropagationHandle /*system_handle*/, AudioPropagationHandle* out_portal_handle) {
+	PRINT_NAME();
+	if (out_portal_handle != nullptr) {
+		*out_portal_handle = AudioPropagationNextHandle();
+	}
+	return 0;
+}
+
+static int32_t KYTY_SYSV_ABI AudioPropagationSourceGetAudioPathCount(
+    AudioPropagationHandle /*source_handle*/, uint32_t* out_count) {
+	PRINT_NAME();
+	if (out_count != nullptr) {
+		*out_count = 0;
+	}
+	return 0;
+}
+
+static int32_t KYTY_SYSV_ABI AudioPropagationStubOk() {
+	PRINT_NAME();
+	return 0;
+}
+
 LIB_DEFINE(InitAudio_1_AudioPropagation) {
 	LIB_FUNC("7xyAxrusLko", LibAudioPropagation::AudioPropagationSystemQueryMemory);
 	LIB_FUNC("aNEqtSHdUSo", LibAudioPropagation::AudioPropagationSystemCreate);
@@ -172,6 +195,17 @@ LIB_DEFINE(InitAudio_1_AudioPropagation) {
 	LIB_FUNC("CPLV6G-eXmk", LibAudioPropagation::AudioPropagationSystemRegisterMaterial);
 	LIB_FUNC("kIdb+iQUzCs", LibAudioPropagation::AudioPropagationSystemSetAttributes);
 	LIB_FUNC("ht-QXT3zGxo", LibAudioPropagation::AudioPropagationSystemGetRays);
+	LIB_FUNC("b-dYXrjSNZU", LibAudioPropagation::AudioPropagationPortalCreate);
+	LIB_FUNC("ZQXE-xS6MTE", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("WXMhENV2NcA", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("S0JwP2AFTTE", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("x5VPqg5iyAk", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("XKCN4gpeYsM", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("VlBT16890mA", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("PBcrVpEqUVY", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("5vzOS2pHMFc", LibAudioPropagation::AudioPropagationStubOk);
+	LIB_FUNC("G+QLTfyLMYk", LibAudioPropagation::AudioPropagationSourceGetAudioPathCount);
+	LIB_FUNC("aKJZx7wCma8", LibAudioPropagation::AudioPropagationSystemGetRays);
 }
 
 } // namespace LibAudioPropagation
@@ -182,6 +216,17 @@ LIB_NAME("AudioOut", "AudioOut");
 
 namespace AudioOut = Audio::AudioOut;
 
+static int32_t KYTY_SYSV_ABI AudioOutSetMixLevelPadSpk(int32_t /*handle*/, int32_t /*mix_level*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+static int32_t KYTY_SYSV_ABI AudioOutDeviceIdOpen(int32_t user_id, int32_t type, int32_t index,
+                                                  uint32_t len, uint32_t freq, uint32_t param) {
+	PRINT_NAME();
+	return AudioOut::AudioOutOpen(user_id, type, index, len, freq, param);
+}
+
 LIB_DEFINE(InitAudio_1_AudioOut) {
 	LIB_FUNC("JfEPXVxhFqA", AudioOut::AudioOutInit);
 	LIB_FUNC("ekNvsT22rsY", AudioOut::AudioOutOpen);
@@ -191,6 +236,8 @@ LIB_DEFINE(InitAudio_1_AudioOut) {
 	LIB_FUNC("s1--uE9mBFw", AudioOut::AudioOutClose);
 	LIB_FUNC("GrQ9s4IrNaQ", AudioOut::AudioOutGetPortState);
 	LIB_FUNC("R5hemoKKID8", AudioOut::AudioOutGetSystemState);
+	LIB_FUNC("wVwPU50pS1c", AudioOutSetMixLevelPadSpk);
+	LIB_FUNC_IN("AudioOutDeviceService", "cx2dYFbzIAg", AudioOutDeviceIdOpen);
 }
 
 } // namespace LibAudioOut
@@ -241,12 +288,18 @@ LIB_NAME("AudioIn", "AudioIn");
 
 namespace AudioIn = Audio::AudioIn;
 
+static int32_t KYTY_SYSV_ABI AudioInStubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 LIB_DEFINE(InitAudio_1_AudioIn) {
 	LIB_FUNC("5NE8Sjc7VC8", AudioIn::AudioInOpen);
 	LIB_FUNC("nya-R5gDYhM", AudioIn::AudioInHqOpen);
 	LIB_FUNC("Jh6WbHhnI68", AudioIn::AudioInClose);
 	LIB_FUNC("LozEOU8+anM", AudioIn::AudioInInput);
 	LIB_FUNC("BohEAQ7DlUE", AudioIn::AudioInGetSilentState);
+	LIB_FUNC("X+4jdIS75P0", AudioInStubOk);
 }
 
 } // namespace LibAudioIn
@@ -257,8 +310,52 @@ LIB_NAME("VoiceQoS", "VoiceQoS");
 
 namespace VoiceQoS = Audio::VoiceQoS;
 
+static std::atomic<int32_t> g_voice_qos_next_id {1};
+
+static int32_t KYTY_SYSV_ABI VoiceQoSCreateEndpoint(int32_t* out_id) {
+	PRINT_NAME();
+	if (out_id != nullptr) {
+		*out_id = g_voice_qos_next_id.fetch_add(1, std::memory_order_relaxed);
+	}
+	return OK;
+}
+
+static int32_t KYTY_SYSV_ABI VoiceQoSGetLocalEndpointAttribute(int32_t /*id*/, uint32_t /*attr*/,
+                                                               void* value, size_t size) {
+	PRINT_NAME();
+	if (value != nullptr && size > 0) {
+		std::memset(value, 0, size);
+	}
+	return OK;
+}
+
+static int32_t KYTY_SYSV_ABI VoiceQoSReadPacket(int32_t /*id*/, void* /*data*/, uint32_t* size) {
+	PRINT_NAME();
+	if (size != nullptr) {
+		*size = 0;
+	}
+	return OK;
+}
+
+static int32_t KYTY_SYSV_ABI VoiceQoSStubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 LIB_DEFINE(InitAudio_1_VoiceQoS) {
 	LIB_FUNC("U8IfNl6-Css", VoiceQoS::VoiceQoSInit);
+	LIB_FUNC("lvNClhNHzxI", VoiceQoSCreateEndpoint);
+	LIB_FUNC("iqQQW2cBmWU", VoiceQoSCreateEndpoint);
+	LIB_FUNC("kE0kdvcHTiY", VoiceQoSStubOk);
+	LIB_FUNC("H4zqFaDhHW4", VoiceQoSStubOk);
+	LIB_FUNC("kLU6hhXsa2A", VoiceQoSStubOk);
+	LIB_FUNC("j9Xt85krooc", VoiceQoSStubOk);
+	LIB_FUNC("ATRGkmbolVM", VoiceQoSStubOk);
+	LIB_FUNC("eZu2RP0Ma3w", VoiceQoSGetLocalEndpointAttribute);
+	LIB_FUNC("F7wS7FbfumQ", VoiceQoSStubOk);
+	LIB_FUNC("cpC-zyHoMik", VoiceQoSStubOk);
+	LIB_FUNC("PWokFqab5q4", VoiceQoSReadPacket);
+	LIB_FUNC("SpxLratrO1Q", VoiceQoSStubOk);
 }
 
 } // namespace LibVoiceQoS
@@ -266,6 +363,16 @@ LIB_DEFINE(InitAudio_1_VoiceQoS) {
 namespace LibVoiceChat {
 
 LIB_NAME("VoiceChat", "VoiceChat");
+
+static std::atomic<int32_t> g_voice_chat_next_req_id {1};
+
+static int KYTY_SYSV_ABI VoiceChatCreateRequest(const void* /*param*/, int32_t* out_id) {
+	PRINT_NAME();
+	if (out_id != nullptr) {
+		*out_id = g_voice_chat_next_req_id.fetch_add(1, std::memory_order_relaxed);
+	}
+	return OK;
+}
 
 static int KYTY_SYSV_ABI VoiceChatStub() {
 	return OK;
@@ -275,6 +382,24 @@ LIB_DEFINE(InitAudio_1_VoiceChat) {
 	LIB_FUNC("spdS-hedavE", VoiceChatStub);
 	LIB_FUNC("Ptmkf9UnWBg", VoiceChatStub);
 	LIB_FUNC("CscDZAFA5+c", VoiceChatStub);
+	LIB_FUNC("hR8-CKMl2JQ", VoiceChatCreateRequest);
+	LIB_FUNC("eEMpsX1fGHU", VoiceChatStub);
+	LIB_FUNC("ajXKK3BOVc8", VoiceChatStub);
+	LIB_FUNC("y7MgGX889Mo", VoiceChatStub);
+	LIB_FUNC("sW3km27c12M", VoiceChatStub);
+	LIB_FUNC("zbKF-ejbR0Q", VoiceChatStub);
+	LIB_FUNC("hpG+mR4EbpE", VoiceChatStub);
+	LIB_FUNC("X3BWlTuErbk", VoiceChatStub);
+	LIB_FUNC("0rKMjtnMATU", VoiceChatStub);
+	LIB_FUNC("po9eImAEhY4", VoiceChatStub);
+	LIB_FUNC("q75YGaxUT3s", VoiceChatStub);
+	LIB_FUNC("j43P62s5SX4", VoiceChatStub);
+	LIB_FUNC("7bu++dneYUU", VoiceChatStub);
+	LIB_FUNC("S+mOdmysfhw", VoiceChatStub);
+	LIB_FUNC("8jiB8eq+BkM", VoiceChatStub);
+	LIB_FUNC("ZpO7G7+nd2E", VoiceChatStub);
+	LIB_FUNC("aT9KhNAu0RY", VoiceChatStub);
+	LIB_FUNC("uWNeRp70BRw", VoiceChatStub);
 }
 
 } // namespace LibVoiceChat
@@ -319,6 +444,8 @@ LIB_DEFINE(InitAudio_1_Ajm) {
 	LIB_FUNC("Z9NVCesiP0Q", Ajm::AjmBatchJobRunSplit);
 	LIB_FUNC("1t3ixYNXyuc", Ajm::AjmDecAt9ParseConfigData);
 	LIB_FUNC("eDFeTyi+G3Y", Ajm::AjmDecMp3ParseFrame);
+	LIB_FUNC_IN("AjmWVorbis", "Z4HDpe1ZEa4", LibVoiceChat::VoiceChatStub);
+	LIB_FUNC_IN("AjmWVorbis", "oXShHcqMcX0", LibVoiceChat::VoiceChatStub);
 }
 
 } // namespace LibAjm

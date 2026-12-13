@@ -41,9 +41,19 @@ PkgImageReader::PkgImageReader(std::unique_ptr<Ps5Package> package, PkgNodeTree 
 		m_blockCache = PkgBlockCache::Shared();
 	}
 	m_evictionsAtOpen = m_blockCache->Snapshot().evictions;
+	m_prefetchWorker  = std::thread([this] { PrefetchLoop(); });
 }
 
 PkgImageReader::~PkgImageReader() {
+	{
+		std::lock_guard lock(m_readAheadMutex);
+		m_stopPrefetch = true;
+		m_prefetchQueue.clear();
+	}
+	m_prefetchCv.notify_all();
+	if (m_prefetchWorker.joinable()) {
+		m_prefetchWorker.join();
+	}
 	if (StatsEnabled()) {
 		PrintStats();
 	}
@@ -112,6 +122,57 @@ std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t inde
 
 void PkgImageReader::Prefetch(size_t index) {
 	(void)GetBlock(index, true);
+}
+
+void PkgImageReader::SchedulePrefetch(size_t index) {
+	const PkgBlockKey key {m_packageId, static_cast<uint64_t>(index)};
+	if (m_blockCache && m_blockCache->IsResidentOrInFlight(key)) {
+		return;
+	}
+	{
+		std::lock_guard lock(m_readAheadMutex);
+		if (m_stopPrefetch) {
+			return;
+		}
+		if (std::find(m_prefetchQueue.begin(), m_prefetchQueue.end(), index) !=
+		    m_prefetchQueue.end()) {
+			return;
+		}
+		constexpr size_t kMaxQueuedPrefetches = 4;
+		if (m_prefetchQueue.size() >= kMaxQueuedPrefetches) {
+			m_prefetchQueue.pop_front();
+		}
+		m_prefetchQueue.push_back(index);
+	}
+	m_prefetchCv.notify_one();
+}
+
+void PkgImageReader::PrefetchLoop() {
+	for (;;) {
+		size_t index = 0;
+		{
+			std::unique_lock lock(m_readAheadMutex);
+			m_prefetchCv.wait(lock, [this] { return m_stopPrefetch || !m_prefetchQueue.empty(); });
+			if (m_stopPrefetch) {
+				return;
+			}
+			index = m_prefetchQueue.front();
+			m_prefetchQueue.pop_front();
+		}
+		// When multiple demand reads are already waiting on storage (e.g. random streaming burst
+		// on an external USB/HDD), skip speculative I/O rather than competing with demand reads.
+		if (m_activeDemandReads.load(std::memory_order_relaxed) >= 2u) {
+			continue;
+		}
+		const PkgBlockKey key {m_packageId, static_cast<uint64_t>(index)};
+		if (m_blockCache && m_blockCache->IsResidentOrInFlight(key)) {
+			continue;
+		}
+		try {
+			Prefetch(index);
+		} catch (...) {
+		}
+	}
 }
 
 std::shared_ptr<PkgImageReader> PkgImageReader::Open(std::unique_ptr<Ps5Package> package,
@@ -258,44 +319,50 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 	const int64_t end = begin + static_cast<int64_t>(count);
 	uint64_t done = 0;
 	int64_t position = begin;
+	struct ScopedDemandRead {
+		std::atomic<uint32_t>& counter;
+		explicit ScopedDemandRead(std::atomic<uint32_t>& c): counter(c) {
+			counter.fetch_add(1, std::memory_order_relaxed);
+		}
+		~ScopedDemandRead() { counter.fetch_sub(1, std::memory_order_relaxed); }
+	};
+
 	try {
-		while (position < end) {
-			const size_t index = m_image->FindBlock(position);
-			const auto& block = m_image->GetBlock(index);
-			const int64_t within = position - block.logical;
-			const uint64_t length = std::min<uint64_t>(
-			    static_cast<uint64_t>(block.uncompressed - within),
-			    static_cast<uint64_t>(end - position));
-			auto decoded = GetBlock(index);
-			std::memcpy(out + done, decoded->data() + within,
-			            static_cast<size_t>(length));
-			done += length;
-			position += static_cast<int64_t>(length);
+		{
+			ScopedDemandRead active(m_activeDemandReads);
+			while (position < end) {
+				const size_t   index  = m_image->FindBlock(position);
+				const auto&    block  = m_image->GetBlock(index);
+				const int64_t  within = position - block.logical;
+				const uint64_t length = std::min<uint64_t>(
+				    static_cast<uint64_t>(block.uncompressed - within),
+				    static_cast<uint64_t>(end - position));
+				auto decoded = GetBlock(index);
+				std::memcpy(out + done, decoded->data() + within, static_cast<size_t>(length));
+				done += length;
+				position += static_cast<int64_t>(length);
+			}
 		}
 
-		// Read-ahead is speculative: a failure while scheduling or starting a
-		// prefetch must not turn a demand read that already succeeded into an
-		// error. The block is decoded again on demand if it is ever requested.
+		// Read-ahead is speculative and asynchronous: scheduling never blocks the
+		// caller or turns a completed demand read into an error.
 		try {
 			bool sequential = false;
 			{
 				std::lock_guard lock(m_readAheadMutex);
-				auto it = m_cursors.find(id);
-				sequential = it != m_cursors.end() &&
-				             it->second == static_cast<uint64_t>(begin);
+				auto            it = m_cursors.find(id);
+				sequential = it != m_cursors.end() && it->second == static_cast<uint64_t>(begin);
 				m_cursors[id] = static_cast<uint64_t>(end);
 			}
-			if (sequential && position < fileEnd) {
-				// Two blocks past the current position are enough to hide the decode
-				// latency of the next read without speculating far into the file.
+			if (sequential && position < fileEnd &&
+			    m_activeDemandReads.load(std::memory_order_relaxed) < 2u) {
 				constexpr int kReadAheadBlocks = 2;
-				int scheduled = 0;
-				int64_t ahead = position;
+				int           scheduled        = 0;
+				int64_t       ahead            = position;
 				while (scheduled < kReadAheadBlocks && ahead < fileEnd) {
 					const size_t index = m_image->FindBlock(ahead);
-					Prefetch(index);
-					ahead = m_image->GetBlock(index).logical +
-					        m_image->GetBlock(index).uncompressed;
+					SchedulePrefetch(index);
+					ahead = m_image->GetBlock(index).logical + m_image->GetBlock(index).uncompressed;
 					++scheduled;
 				}
 			}

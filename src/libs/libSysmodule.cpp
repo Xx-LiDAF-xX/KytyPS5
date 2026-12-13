@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/module.h"
+#include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
@@ -48,6 +49,12 @@ static int LoadModule(uint16_t id) {
 	for (const auto& module: g_native_modules) {
 		if (module.id != id) continue;
 		handle = LibKernel::KernelLoadStartModule(module.path, 0, nullptr, 0, nullptr, nullptr);
+		if (handle == LibKernel::KERNEL_ERROR_ENOENT) {
+			// Titles such as PPSA03671 rely on firmware's system module and do not bundle the PRX;
+			// fall back to HLE exports.
+			handle = -1;
+			break;
+		}
 		if (handle < 0) {
 			return handle;
 		}

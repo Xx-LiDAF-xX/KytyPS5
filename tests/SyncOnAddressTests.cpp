@@ -12,6 +12,8 @@
 
 namespace {
 
+using Libs::LibKernel::SyncOnAddress::Wait8;
+using Libs::LibKernel::SyncOnAddress::Wait16;
 using Libs::LibKernel::SyncOnAddress::Wait32;
 using Libs::LibKernel::SyncOnAddress::Wait64;
 using Libs::LibKernel::SyncOnAddress::Wake;
@@ -29,6 +31,10 @@ template <typename T> void Store(T *address, T value) {
 
 void TestInvalidAddress() {
   uint32_t timeout = 1;
+  Check(Wait8(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
+        "wait8 rejects a null address");
+  Check(Wait16(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
+        "wait16 rejects a null address");
   Check(Wait32(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
         "wait32 rejects a null address");
   Check(Wait64(nullptr, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
@@ -38,13 +44,16 @@ void TestInvalidAddress() {
 
   alignas(uint64_t) uint8_t bytes[16] = {};
   auto *misaligned = reinterpret_cast<uint32_t *>(bytes + 1);
+  Check(Wait16(reinterpret_cast<uint16_t *>(bytes + 1), 0, &timeout) ==
+            Libs::LibKernel::KERNEL_ERROR_EINVAL,
+        "wait16 rejects an odd address");
   Check(Wait32(misaligned, 0, &timeout) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
         "wait32 rejects a misaligned address");
   Check(Wait64(reinterpret_cast<uint64_t *>(bytes + 4), 0, &timeout) ==
             Libs::LibKernel::KERNEL_ERROR_EINVAL,
         "wait64 rejects a misaligned address");
-  Check(Wake(misaligned, 1) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-        "wake rejects a misaligned address");
+  Check(Wake(bytes + 1, 1) == OK,
+        "wake accepts 1-byte aligned address for Wait8");
   uint64_t aligned = 0;
   Check(Wake(&aligned, -1) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
         "wake rejects a negative count");
@@ -268,6 +277,46 @@ void TestWakeZeroIsNoOp() {
   }
 }
 
+void TestWait8AndWait16() {
+  alignas(uint64_t) uint8_t bytes[16] = {};
+  uint32_t timeout = 1000000;
+
+  {
+    std::atomic<bool> ready{false};
+    int result = Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT;
+    std::thread waiter([&] {
+      ready.store(true, std::memory_order_release);
+      result = Wait8(bytes + 1, 0, &timeout);
+    });
+    while (!ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Store(bytes + 1, uint8_t{1});
+    Check(Wake(bytes + 1, 1) == OK, "wake succeeds on odd byte address");
+    waiter.join();
+    Check(result == OK, "wait8 wakes on value change plus wake");
+  }
+
+  {
+    auto *word16 = reinterpret_cast<uint16_t *>(bytes + 2);
+    std::atomic<bool> ready{false};
+    int result = Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT;
+    std::thread waiter([&] {
+      ready.store(true, std::memory_order_release);
+      result = Wait16(word16, 0, &timeout);
+    });
+    while (!ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Store(word16, uint16_t{1});
+    Check(Wake(word16, 1) == OK, "wake succeeds on 2-byte aligned address");
+    waiter.join();
+    Check(result == OK, "wait16 wakes on value change plus wake");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -280,6 +329,7 @@ int main() {
   TestAddressesAreIsolated();
   TestCompareRegisterWakeRace();
   TestWakeZeroIsNoOp();
+  TestWait8AndWait16();
   std::printf("SyncOnAddressTests: all passed\n");
   return 0;
 }

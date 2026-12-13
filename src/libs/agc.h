@@ -39,6 +39,8 @@ struct Label;
 int KYTY_SYSV_ABI   AgcInit(uint32_t* state, uint32_t ver);
 void* KYTY_SYSV_ABI AgcGetRegisterDefaults2(uint32_t ver);
 void* KYTY_SYSV_ABI AgcGetRegisterDefaults2Internal(uint32_t ver);
+int KYTY_SYSV_ABI   AgcGetRegisterDefaultRange(uint32_t* dst, uint32_t first_reg, uint32_t end_reg,
+                                               uint32_t space);
 int KYTY_SYSV_ABI   AgcCreateShader(Shader** dst, void* header, const volatile void* code);
 int KYTY_SYSV_ABI   AgcGetFusedShaderSize(SizeAlign* dst, const Shader* front,
                                                  const Shader* back);
@@ -68,6 +70,11 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
                                               const Shader* ps);
 int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shader* gs,
                                                const Shader* ps);
+int KYTY_SYSV_ABI AgcCreateInterpolantMappingCompact(ShaderRegister* regs, const Shader* gs,
+                                                     const Shader* ps);
+int KYTY_SYSV_ABI AgcCreateInterpolantMapping2Compact(ShaderRegister* regs, const Shader* gs,
+                                                      const Shader* ps);
+int KYTY_SYSV_ABI AgcGetPsIndexFormatFlag(uint32_t* out_flags, const Shader* ps);
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadAddress(uint32_t** addr, uint32_t* cmd, int type);
 int KYTY_SYSV_ABI AgcGetDataPacketPayloadRange(MemoryRange* range, uint32_t* cmd, int type);
 int KYTY_SYSV_ABI AgcWriteDataPatchSetAddressOrOffset(uint32_t* cmd, uint64_t address_or_offset);
@@ -356,6 +363,64 @@ uint32_t* KYTY_SYSV_ABI AgcAcbSetFlip(CommandBuffer* buf, uint32_t video_out_han
                                       int32_t display_buffer_index, uint32_t flip_mode,
                                       int64_t flip_arg);
 
+int KYTY_SYSV_ABI       AgcSetFeatureToggle(int enable);
+uint32_t* KYTY_SYSV_ABI AgcCbMemPrefetch(CommandBuffer* buf, const volatile void* addr,
+                                         uint16_t size);
+uint32_t* KYTY_SYSV_ABI AgcDcbAtomicMem(CommandBuffer* buf, uint8_t engine, uint8_t op,
+                                        uint8_t cmd_mode, uint8_t cache_policy,
+                                        volatile void* addr, uint64_t src_data, uint64_t cmp_data,
+                                        uint32_t poll_cycles);
+uint32_t* KYTY_SYSV_ABI AgcAcbAtomicMem(CommandBuffer* buf, uint8_t op, uint8_t cmd_mode,
+                                        volatile void* addr, uint8_t cache_policy,
+                                        uint64_t src_data, uint64_t cmp_data,
+                                        uint32_t poll_cycles);
+uint32_t* KYTY_SYSV_ABI AgcAcbAtomicGds(CommandBuffer* buf, uint32_t op, uint32_t cmd_mode,
+                                        uint32_t append_cmp, uint32_t oa_index,
+                                        uint16_t gds_offset, uint16_t alloc_size, uint32_t gws,
+                                        uint32_t wave_id, uint64_t src_data, uint64_t cmp_data);
+uint32_t* KYTY_SYSV_ABI AgcDcbAtomicGds(CommandBuffer* buf, uint8_t engine, uint32_t op,
+                                        uint32_t cmd_mode, uint32_t append_cmp, uint32_t oa_index,
+                                        uint16_t gds_offset, uint16_t alloc_size, uint32_t gws,
+                                        uint32_t wave_id, uint64_t src_data, uint64_t cmp_data);
+uint32_t* KYTY_SYSV_ABI AgcDcbFillBuffer16(CommandBuffer* buf, void* dst, const uint32_t value[4],
+                                           uint64_t size_in_bytes);
+uint32_t* KYTY_SYSV_ABI AgcDcbCondWrite(CommandBuffer* buf, uint8_t compare_func,
+                                        uint8_t write_space, volatile void* write_addr,
+                                        uint32_t write_data, const volatile void* poll_addr,
+                                        uint32_t reference, uint32_t mask);
+uint64_t KYTY_SYSV_ABI  AgcDcbCondWriteGetSize();
+uint32_t* KYTY_SYSV_ABI AgcDcbSetMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                             uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcDcbPushMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                              uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcAcbPushMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                              uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcAcbSetMarkerSized(CommandBuffer* buf, const char* str, uint32_t size,
+                                             uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcDcbSignalEvent(CommandBuffer* buf, uint32_t event_id);
+uint32_t* KYTY_SYSV_ABI AgcAcbSignalEvent(CommandBuffer* buf, uint32_t event_id);
+uint64_t KYTY_SYSV_ABI  AgcGetSize16();
+uint64_t KYTY_SYSV_ABI  AgcGetSize32();
+uint64_t KYTY_SYSV_ABI  AgcGetContextStateSizeByMode(uint32_t mode);
+int KYTY_SYSV_ABI       AgcInitLabelHeap(void* base, uint64_t size);
+int KYTY_SYSV_ABI       AgcInitLabelHeap2(void* base, uint64_t size);
+int KYTY_SYSV_ABI       AgcGetLabelAddress(uint32_t index, void** out_addr);
+int KYTY_SYSV_ABI       AgcSetDebugFlags(uint32_t flags);
+uint32_t KYTY_SYSV_ABI  AgcGetDebugFlags();
+int KYTY_SYSV_ABI       AgcBranchPatchSetCompareAddress(uint32_t*                cmd,
+                                                        const volatile uint64_t* compare_addr);
+int KYTY_SYSV_ABI       AgcBranchPatchSetElseTarget_0100(uint32_t*                cmd,
+                                                         const volatile uint32_t* target,
+                                                         uint32_t                 size_in_dwords);
+int KYTY_SYSV_ABI       AgcBranchPatchSetElseTarget(uint32_t* cmd, uint8_t cache_policy,
+                                                    const volatile uint32_t* target,
+                                                    uint32_t                 size_in_dwords);
+int KYTY_SYSV_ABI       AgcReleaseMemPatchSetGcrCntl(uint32_t* cmd, uint16_t gcr_cntl);
+int KYTY_SYSV_ABI       AgcReleaseMemPatchSetAction(uint32_t* cmd, uint8_t action);
+int KYTY_SYSV_ABI       AgcWriteDataPatchSetCachePolicy(uint32_t* cmd, uint8_t cache_policy);
+int KYTY_SYSV_ABI       AgcWriteDataPatchSetDst(uint32_t* cmd, uint8_t dst);
+int KYTY_SYSV_ABI       AgcWriteDataPatchSetDstLow(uint32_t* cmd, uint8_t dst);
+
 } // namespace Agc
 
 namespace AgcDriver {
@@ -395,6 +460,9 @@ int KYTY_SYSV_ABI  AgcDriverSetHsOffchipParam(uint64_t value0, uint64_t value1, 
 bool KYTY_SYSV_ABI AgcDriverIsCaptureInProgress();
 int KYTY_SYSV_ABI  AgcDriverTriggerCapture(uint32_t num_frames);
 int KYTY_SYSV_ABI  AgcDriverRegisterDefaultOwner();
+int KYTY_SYSV_ABI  AgcDriverNoopOk();
+int KYTY_SYSV_ABI  AgcDriverReturnOne();
+int KYTY_SYSV_ABI  AgcDriverReturnUnsupported1000();
 
 } // namespace AgcDriver
 

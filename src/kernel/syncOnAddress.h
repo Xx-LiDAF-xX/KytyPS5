@@ -8,6 +8,8 @@
 
 namespace Libs::LibKernel::SyncOnAddress {
 
+int Wait8(volatile uint8_t* address, uint8_t expected, const uint32_t* timeout_micros);
+int Wait16(volatile uint16_t* address, uint16_t expected, const uint32_t* timeout_micros);
 int Wait32(volatile uint32_t* address, uint32_t expected, const uint32_t* timeout_micros);
 int Wait64(volatile uint64_t* address, uint64_t expected, const uint32_t* timeout_micros);
 int Wait64(volatile uint64_t* address, uint64_t expected, std::chrono::nanoseconds timeout);

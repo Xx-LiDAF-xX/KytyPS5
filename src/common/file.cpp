@@ -210,6 +210,30 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	}
 }
 
+bool File::ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_read) const {
+	if (IsInvalid()) {
+		if (bytes_read != nullptr) {
+			*bytes_read = 0;
+		}
+		return false;
+	}
+
+	if (m_p->archive != nullptr) {
+		bool error = false;
+		m_p->archive->ReadAt(offset, data, size, bytes_read, &error);
+		return !error;
+	}
+
+	if (m_p->f != nullptr) {
+		return SysFilePread(data, size, offset, *m_p->f, bytes_read);
+	}
+
+	if (bytes_read != nullptr) {
+		*bytes_read = 0;
+	}
+	return false;
+}
+
 bool File::HasReadError() const {
 	EXIT_IF(IsInvalid());
 	return m_p->archive != nullptr && m_p->archive->HasError();

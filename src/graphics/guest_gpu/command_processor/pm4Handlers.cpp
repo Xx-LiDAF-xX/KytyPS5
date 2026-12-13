@@ -1130,6 +1130,10 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 KYTY_CP_OP_PARSER(CpOpNop) {
 	KYTY_PROFILER_FUNCTION();
 
+	if (((cmd_id >> 8u) & 0xffu) != Pm4::IT_NOP) {
+		return KYTY_PM4_LEN(cmd_id) - 1;
+	}
+
 	auto r = KYTY_PM4_R(cmd_id);
 
 	if (r == Pm4::R_ZERO) {
@@ -1145,6 +1149,91 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 	EXIT("unknown custom code at 0x%05" PRIx32 ": 0x%02" PRIx32 "\n", num_dw - dw, r);
 
 	return 0;
+}
+
+KYTY_CP_OP_PARSER(CpOpAtomicGds) {
+	KYTY_PROFILER_FUNCTION();
+
+	const auto payload_dw = KYTY_PM4_LEN(cmd_id) - 1u;
+	EXIT_NOT_IMPLEMENTED(payload_dw != 10u);
+	return payload_dw;
+}
+
+KYTY_CP_OP_PARSER(CpOpAtomicMem) {
+	KYTY_PROFILER_FUNCTION();
+
+	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 9u);
+
+	const uint32_t op          = buffer[0] & 0x7fu;
+	const uint32_t command     = (buffer[0] >> 8u) & 0xfu;
+	const uint64_t align_mask  = (op & 0x20u) != 0 ? 0x7ull : 0x3ull;
+	auto*          addr        = reinterpret_cast<void*>(
+	    (static_cast<uint64_t>(buffer[1]) | (static_cast<uint64_t>(buffer[2]) << 32u)) &
+	    ~align_mask);
+	const uint64_t src_data = buffer[3] | (static_cast<uint64_t>(buffer[4]) << 32u);
+	const uint64_t cmp_data = buffer[5] | (static_cast<uint64_t>(buffer[6]) << 32u);
+
+	cp.AtomicMem(op, command, addr, src_data, cmp_data);
+	return 8u;
+}
+
+KYTY_CP_OP_PARSER(CpOpCondWrite) {
+	KYTY_PROFILER_FUNCTION();
+
+	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 9u);
+
+	const uint32_t func        = buffer[0] & 0x7u;
+	const bool     poll_mem    = (buffer[0] & 0x10u) != 0;
+	const uint32_t write_space = (buffer[0] >> 8u) & 0x3u;
+	const uint64_t poll_addr   =
+	    (static_cast<uint64_t>(buffer[1]) & ~0x3ull) | (static_cast<uint64_t>(buffer[2]) << 32u);
+	const uint32_t reference  = buffer[3];
+	const uint32_t mask       = buffer[4];
+	const uint64_t write_addr =
+	    static_cast<uint64_t>(buffer[5]) | (static_cast<uint64_t>(buffer[6]) << 32u);
+	const uint32_t write_data = buffer[7];
+
+	EXIT_NOT_IMPLEMENTED(!poll_mem || poll_addr == 0);
+
+	if (func != 7u) {
+		const uint32_t poll_val = *reinterpret_cast<const volatile uint32_t*>(poll_addr);
+		if (TestWaitRegMemValue(poll_val, reference, mask, func)) {
+			if (write_space == 1u) {
+				EXIT_NOT_IMPLEMENTED(write_addr == 0 || (write_addr & 0x3u) != 0);
+				*reinterpret_cast<volatile uint32_t*>(write_addr) = write_data;
+			} else if (write_space == 0u) {
+				const auto reg_offset = static_cast<uint32_t>(write_addr & 0x3ffffu);
+				if (reg_offset >= 0xC000u && reg_offset - 0xC000u < Pm4::UC_NUM &&
+				    g_hw_uc_indirect_func[reg_offset - 0xC000u] != nullptr) {
+					g_hw_uc_indirect_func[reg_offset - 0xC000u](cp, reg_offset - 0xC000u,
+					                                            write_data);
+				} else if (reg_offset >= 0xA000u && reg_offset - 0xA000u < Pm4::CX_NUM &&
+				           g_hw_ctx_indirect_func[reg_offset - 0xA000u] != nullptr) {
+					g_hw_ctx_indirect_func[reg_offset - 0xA000u](cp, reg_offset - 0xA000u,
+					                                             write_data);
+				} else if (reg_offset >= 0x2C00u && reg_offset - 0x2C00u < Pm4::SH_NUM &&
+				           g_hw_sh_indirect_func[reg_offset - 0x2C00u] != nullptr) {
+					g_hw_sh_indirect_func[reg_offset - 0x2C00u](cp, reg_offset - 0x2C00u,
+					                                            write_data);
+				}
+			} else {
+				EXIT("unsupported cond_write write_space: %" PRIu32 "\n", write_space);
+			}
+		}
+	}
+
+	return 8u;
+}
+
+KYTY_CP_OP_PARSER(CpOpFillBuffer16) {
+	KYTY_PROFILER_FUNCTION();
+
+	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 9u);
+
+	const uint64_t dst  = buffer[0] | (static_cast<uint64_t>(buffer[1]) << 32u);
+	const uint64_t size = buffer[2] | (static_cast<uint64_t>(buffer[3]) << 32u);
+	cp.FillBuffer16(dst, size, buffer + 4);
+	return 8u;
 }
 
 KYTY_CP_OP_PARSER(CpOpNumInstances) {

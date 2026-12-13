@@ -38,6 +38,21 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 	}
 }
 
+bool SysFilePread(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
+                 uint32_t* bytes_read) {
+	const int fd = fileno(f.f);
+	for (;;) {
+		const ssize_t got = ::pread(fd, data, size, static_cast<off_t>(offset));
+		if (got < 0 && errno == EINTR) {
+			continue;
+		}
+		if (bytes_read != nullptr) {
+			*bytes_read = got > 0 ? static_cast<uint32_t>(got) : 0;
+		}
+		return got >= 0;
+	}
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	size_t w = fwrite(data, 1, size, f.f);
 	if (bytes_written != nullptr) {
@@ -81,7 +96,11 @@ void SysFileClose(sys_file_t* f) {
 }
 
 uint64_t SysFileSize(sys_file_t& f) {
-	// Preserve sizes above 4 GiB.
+	struct stat st {};
+	if (fstat(fileno(f.f), &st) == 0 && st.st_size >= 0) {
+		return static_cast<uint64_t>(st.st_size);
+	}
+	// Fallback preserving sizes above 4 GiB.
 	const off_t pos = ftello(f.f);
 	if (pos < 0) {
 		return 0;

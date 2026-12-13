@@ -39,6 +39,14 @@ static int KYTY_SYSV_ABI sceRazorCpuPushMarkerStatic(const char*) {
 	return 0;
 }
 
+static int KYTY_SYSV_ABI RazorCpuJobManagerDispatch(uint64_t, uint64_t, uint64_t) {
+	return 0;
+}
+
+static int KYTY_SYSV_ABI RazorCpuStub0() {
+	return 0;
+}
+
 LIB_DEFINE(InitRazorCpu_1) {
 	LIB_FUNC("EboejOQvLL4", LibRazorCpu::RazorCpuIsCapturing);
 	LIB_FUNC("YpkGsMXP3ew", LibRazorCpu::RazorCpuPopMarker);
@@ -46,6 +54,9 @@ LIB_DEFINE(InitRazorCpu_1) {
 	LIB_FUNC("XCuZoBSVFG8", LibRazorCpu::RazorCpuNamedSync);
 	LIB_FUNC("Ax7NjOzctIM", LibRazorCpu::RazorCpuSync);
 	LIB_FUNC("uZrOwuNJX-M", LibRazorCpu::sceRazorCpuPushMarkerStatic);
+	LIB_FUNC("dnEdyY4+klQ", LibRazorCpu::RazorCpuJobManagerDispatch);
+	LIB_FUNC("9FowWFMEIM8", LibRazorCpu::RazorCpuStub0);
+	LIB_FUNC("KP+TBWGHlgs", LibRazorCpu::RazorCpuStub0);
 }
 
 } // namespace LibRazorCpu

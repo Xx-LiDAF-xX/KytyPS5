@@ -318,6 +318,158 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	}
 }
 
+namespace {
+
+template <typename T>
+bool ExecuteAtomicMemOp(uint32_t base_op, uint32_t command, T* target, T src, T cmp) {
+	using SignedT = std::make_signed_t<T>;
+	std::atomic_ref<T> ref(*target);
+
+	switch (base_op) {
+		case 0x07: // SWAP
+			(void)ref.exchange(src, std::memory_order_acq_rel);
+			return true;
+		case 0x08: { // CMPSWAP
+			T          expected = cmp;
+			const bool matched  = ref.compare_exchange_strong(expected, src, std::memory_order_acq_rel,
+			                                                  std::memory_order_acquire);
+			return command != 1u || matched;
+		}
+		case 0x09: // ADD
+			(void)ref.fetch_add(src, std::memory_order_acq_rel);
+			return true;
+		case 0x0a: // SUB
+			(void)ref.fetch_sub(src, std::memory_order_acq_rel);
+			return true;
+		case 0x0b: { // RSUB
+			T cur = ref.load(std::memory_order_relaxed);
+			while (!ref.compare_exchange_weak(cur, static_cast<T>(src - cur),
+			                                  std::memory_order_acq_rel,
+			                                  std::memory_order_relaxed)) {}
+			return true;
+		}
+		case 0x0c: { // SMIN
+			T cur = ref.load(std::memory_order_relaxed);
+			for (;;) {
+				const T next = static_cast<T>(
+				    std::min(static_cast<SignedT>(cur), static_cast<SignedT>(src)));
+				if (ref.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+				                              std::memory_order_relaxed)) {
+					break;
+				}
+			}
+			return true;
+		}
+		case 0x0d: { // UMIN
+			T cur = ref.load(std::memory_order_relaxed);
+			while (!ref.compare_exchange_weak(cur, std::min(cur, src), std::memory_order_acq_rel,
+			                                  std::memory_order_relaxed)) {}
+			return true;
+		}
+		case 0x0e: { // SMAX
+			T cur = ref.load(std::memory_order_relaxed);
+			for (;;) {
+				const T next = static_cast<T>(
+				    std::max(static_cast<SignedT>(cur), static_cast<SignedT>(src)));
+				if (ref.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+				                              std::memory_order_relaxed)) {
+					break;
+				}
+			}
+			return true;
+		}
+		case 0x0f: { // UMAX
+			T cur = ref.load(std::memory_order_relaxed);
+			while (!ref.compare_exchange_weak(cur, std::max(cur, src), std::memory_order_acq_rel,
+			                                  std::memory_order_relaxed)) {}
+			return true;
+		}
+		case 0x10: // AND
+			(void)ref.fetch_and(src, std::memory_order_acq_rel);
+			return true;
+		case 0x11: // OR
+			(void)ref.fetch_or(src, std::memory_order_acq_rel);
+			return true;
+		case 0x12: // XOR
+			(void)ref.fetch_xor(src, std::memory_order_acq_rel);
+			return true;
+		case 0x13: { // INC (wrap after src)
+			T cur = ref.load(std::memory_order_relaxed);
+			for (;;) {
+				const T next = (cur >= src) ? T {0} : static_cast<T>(cur + 1u);
+				if (ref.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+				                              std::memory_order_relaxed)) {
+					break;
+				}
+			}
+			return true;
+		}
+		case 0x14: { // DEC (wrap at 0 or > src)
+			T cur = ref.load(std::memory_order_relaxed);
+			for (;;) {
+				const T next = (cur == 0 || cur > src) ? src : static_cast<T>(cur - 1u);
+				if (ref.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+				                              std::memory_order_relaxed)) {
+					break;
+				}
+			}
+			return true;
+		}
+		default:
+			EXIT("unsupported atomic_mem op: 0x%02" PRIx32 "\n", base_op);
+	}
+	return true;
+}
+
+} // namespace
+
+void CommandProcessor::AtomicMem(uint32_t op, uint32_t command, void* addr, uint64_t src_data,
+                                 uint64_t cmp_data) {
+	EXIT_IF(addr == nullptr);
+	EXIT_NOT_IMPLEMENTED(command > 1u);
+
+	const uint32_t base_op = op & 0x1fu;
+	const bool     is_64   = (op & 0x20u) != 0;
+	const bool     done    = is_64 ? ExecuteAtomicMemOp<uint64_t>(base_op, command,
+	                                                              static_cast<uint64_t*>(addr),
+	                                                              src_data, cmp_data)
+	                               : ExecuteAtomicMemOp<uint32_t>(
+	                                     base_op, command, static_cast<uint32_t*>(addr),
+	                                     static_cast<uint32_t>(src_data),
+	                                     static_cast<uint32_t>(cmp_data));
+	if (!done) {
+		SuspendPm4();
+	}
+}
+
+void CommandProcessor::FillBuffer16(uint64_t dst, uint64_t size_in_bytes,
+                                    const uint32_t value[4]) {
+	if (size_in_bytes == 0) {
+		return;
+	}
+	EXIT_IF(dst == 0 || value == nullptr);
+	EXIT_NOT_IMPLEMENTED((dst & 0x3u) != 0 || (size_in_bytes & 0x3u) != 0);
+
+	auto& buffers = m_renderer.GetBufferCache();
+	buffers.EndDrawWindow();
+	if (value[0] == value[1] && value[1] == value[2] && value[2] == value[3]) {
+		buffers.FillBuffer(dst, size_in_bytes, value[0], false);
+		return;
+	}
+
+	(void)m_renderer.GetTextureCache().ClearMeta(dst);
+	(void)m_renderer.InvalidateMemory(dst, size_in_bytes);
+	auto*          out       = reinterpret_cast<uint32_t*>(dst);
+	const uint64_t num_quads = size_in_bytes >> 4u;
+	for (uint64_t i = 0; i < num_quads; i++) {
+		std::memcpy(out + i * 4u, value, 4u * sizeof(uint32_t));
+	}
+	const uint32_t rem_dwords = static_cast<uint32_t>((size_in_bytes & 0xfu) >> 2u);
+	for (uint32_t j = 0; j < rem_dwords; j++) {
+		out[num_quads * 4u + j] = value[j];
+	}
+}
+
 void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);

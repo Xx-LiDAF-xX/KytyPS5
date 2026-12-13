@@ -4,6 +4,8 @@
 #include "libs/errno.h"
 #include "loader/symbolDatabase.h"
 
+#include <atomic>
+
 namespace Libs {
 
 namespace LibContentDelete {
@@ -211,10 +213,41 @@ static int KYTY_SYSV_ABI ContentExportInit2(const ContentExportInitParam2* init_
 	return OK;
 }
 
+static std::atomic<int32_t> g_next_export_id {1};
+
+static int32_t KYTY_SYSV_ABI ContentExportStart() {
+	PRINT_NAME();
+	return g_next_export_id.fetch_add(1);
+}
+
+static int KYTY_SYSV_ABI ContentExportFromData(const void* param, uint32_t /*num*/,
+                                               const void* /*info*/, void* /*out_info*/) {
+	PRINT_NAME();
+	if (param == nullptr) {
+		return CONTENT_EXPORT_ERROR_INVALID_PARAM;
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI ContentExportFinish(int32_t /*export_id*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+static int KYTY_SYSV_ABI ContentExportTerm() {
+	PRINT_NAME();
+	g_initialized = false;
+	return OK;
+}
+
 } // namespace ContentExport
 
 LIB_DEFINE(InitContentExport_1) {
 	LIB_FUNC("0GnN4QCgIfs", ContentExport::ContentExportInit2);
+	LIB_FUNC("FCygF4Ec4so", ContentExport::ContentExportStart);
+	LIB_FUNC("AOWqIYsgVHs", ContentExport::ContentExportFromData);
+	LIB_FUNC("tb3cZTCl8Ps", ContentExport::ContentExportFinish);
+	LIB_FUNC("+KDWny9Y-6k", ContentExport::ContentExportTerm);
 }
 
 } // namespace LibContentExport
@@ -249,10 +282,17 @@ static int KYTY_SYSV_ABI ContentSearchInit(const ContentSearchInitParam* init_pa
 	return OK;
 }
 
+static int KYTY_SYSV_ABI ContentSearchTerm() {
+	PRINT_NAME();
+	g_initialized = false;
+	return OK;
+}
+
 } // namespace ContentSearch
 
 LIB_DEFINE(InitContentSearch_1) {
 	LIB_FUNC("dPj4ZtRcIWk", ContentSearch::ContentSearchInit);
+	LIB_FUNC("1xSZodB2geA", ContentSearch::ContentSearchTerm);
 }
 
 } // namespace LibContentSearch
@@ -289,10 +329,17 @@ static int KYTY_SYSV_ABI ContentDeleteInitialize(const ContentDeleteInitParam* i
 	return OK;
 }
 
+static int KYTY_SYSV_ABI ContentDeleteTerminate() {
+	PRINT_NAME();
+	g_initialized = false;
+	return OK;
+}
+
 } // namespace ContentDelete
 
 LIB_DEFINE(InitContentDelete_1) {
 	LIB_FUNC("zoxb0wEChEM", ContentDelete::ContentDeleteInitialize);
+	LIB_FUNC("5XLSih32qHA", ContentDelete::ContentDeleteTerminate);
 }
 
 } // namespace LibContentDelete

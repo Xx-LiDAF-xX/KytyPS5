@@ -2369,10 +2369,29 @@ int KYTY_SYSV_ABI FontRenderCharGlyphImageHorizontal(FontHandle font_handle, uin
 	return OK;
 }
 
+static int KYTY_SYSV_ABI FontDettachDeviceCacheBuffer(FontHandle /*font_handle*/,
+                                                      void**     out_buffer) {
+	PRINT_NAME();
+	if (out_buffer != nullptr) {
+		*out_buffer = nullptr;
+	}
+	return OK;
+}
+
+// sce_libSceFontGsm dereferences output pointer if return == 0; returning
+// FONT_ERROR_NO_SUPPORT_CODE makes FontGsm cleanly skip unsupported glyph/table hooks.
+static int KYTY_SYSV_ABI FontGsmUnsupported() {
+	PRINT_NAME();
+	return FONT_ERROR_NO_SUPPORT_CODE;
+}
+
 } // namespace Font
 
 LIB_DEFINE(InitFont_1) {
 	LIB_FUNC("CUKn5pX-NVY", Font::FontAttachDeviceCacheBuffer);
+	LIB_FUNC("UuY-OJF+f0k", Font::FontDettachDeviceCacheBuffer);
+	LIB_FUNC("CfkpBe2CqBQ", Font::FontGsmUnsupported);
+	LIB_FUNC("FL0unhGcFvI", Font::FontGsmUnsupported);
 	LIB_FUNC("vzHs3C8lWJk", Font::FontCloseFont);
 	LIB_FUNC("WaSFJoRWXaI", Font::FontCreateRendererWithEdition);
 	LIB_FUNC("exAxkyVLt0s", Font::FontDestroyRenderer);

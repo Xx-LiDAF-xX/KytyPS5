@@ -29,6 +29,7 @@ constexpr uint32_t IT_CLEAR_STATE               = 0x12;
 constexpr uint32_t IT_INDEX_BUFFER_SIZE         = 0x13;
 constexpr uint32_t IT_DISPATCH_DIRECT           = 0x15;
 constexpr uint32_t IT_DISPATCH_INDIRECT         = 0x16;
+constexpr uint32_t IT_ATOMIC_GDS                = 0x1D;
 constexpr uint32_t IT_ATOMIC_MEM                = 0x1E;
 constexpr uint32_t IT_SET_PREDICATION           = 0x20;
 constexpr uint32_t IT_COND_EXEC                 = 0x22;
@@ -52,6 +53,7 @@ constexpr uint32_t IT_COPY_DATA                 = 0x40;
 constexpr uint32_t IT_CP_DMA                    = 0x41;
 constexpr uint32_t IT_PFP_SYNC_ME               = 0x42;
 constexpr uint32_t IT_SURFACE_SYNC              = 0x43;
+constexpr uint32_t IT_COND_WRITE                = 0x45;
 constexpr uint32_t IT_EVENT_WRITE               = 0x46;
 constexpr uint32_t IT_RELEASE_MEM               = 0x49;
 constexpr uint32_t IT_DMA_DATA                  = 0x50;
@@ -68,6 +70,7 @@ constexpr uint32_t IT_SET_UCONFIG_REG           = 0x79;
 constexpr uint32_t IT_SET_UCONFIG_REG_INDEX     = 0x7A;
 constexpr uint32_t IT_DISPATCH_DRAW             = 0x8D;
 constexpr uint32_t IT_GET_LOD_STATS             = 0x8E;
+constexpr uint32_t IT_MEM_PREFETCH              = 0x91;
 constexpr uint32_t IT_WAIT_REG_MEM_64           = 0x93;
 constexpr uint32_t IT_SET_CONTEXT_REG_INDIRECT  = 0x9F;
 
@@ -76,8 +79,9 @@ constexpr uint32_t IT_SET_CONTEXT_REG_INDIRECT  = 0x9F;
 constexpr uint32_t R_ZERO          = 0x00;
 constexpr uint32_t R_PUSH_MARKER   = 0x0B;
 constexpr uint32_t R_POP_MARKER    = 0x0C;
-constexpr uint32_t R_CONTEXT_STATE = 0x1A;
-constexpr uint32_t R_PSSR          = 0x1B;
+constexpr uint32_t R_CONTEXT_STATE  = 0x1A;
+constexpr uint32_t R_PSSR           = 0x1B;
+constexpr uint32_t R_FILL_BUFFER_16 = 0x1C;
 
 constexpr uint32_t R_NUM = 0x3F + 1;
 

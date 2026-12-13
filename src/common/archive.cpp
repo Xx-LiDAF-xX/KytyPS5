@@ -33,7 +33,8 @@ public:
 	    : m_reader(std::move(reader)) {}
 
 	std::optional<Entry> Find(std::string_view member) override {
-		const auto node = m_reader->LookUp(member);
+		std::lock_guard lock(m_mutex);
+		const auto      node = m_reader->LookUp(member);
 		if (node == ZARCHIVE_INVALID_NODE) {
 			return {};
 		}
@@ -41,7 +42,8 @@ public:
 	}
 
 	std::vector<File::DirEntry> List(std::string_view member) override {
-		const auto node = m_reader->LookUp(member);
+		std::lock_guard lock(m_mutex);
+		const auto      node = m_reader->LookUp(member);
 		if (!m_reader->IsDirectory(node)) {
 			return {};
 		}
@@ -61,11 +63,13 @@ public:
 	}
 
 	uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) override {
-		// ZArchiveReader already serializes access to its stream and decompression cache.
+		// ZArchiveReader mutates its shared ifstream cursor, LRU pointers, and scratch buffer.
+		std::lock_guard lock(m_mutex);
 		return m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
 	}
 
 private:
+	std::mutex                      m_mutex;
 	std::unique_ptr<ZArchiveReader> m_reader;
 };
 
@@ -167,27 +171,28 @@ std::mutex                                                              g_reader
 std::unordered_map<std::filesystem::path, std::weak_ptr<ArchiveReader>> g_readers;
 
 // Guest stacks can be only 64 KiB. Decompress on an ordinary host stack, then copy into guest
-// memory on the caller so GPU-tracked writes use its fault handler. A single worker bounds host
-// threads and avoids duplicating the archive's own block cache. Requests live on waiting callers.
+// memory on the caller so GPU-tracked writes use its fault handler. Four workers parallelize
+// Kraken/Zstd decodes while reserving one lane for <= 64 KiB reads so audio/metadata/header
+// lookups never stall behind multi-megabyte streaming reads on slower external drives.
 class ArchiveIoThread {
 public:
 	static ArchiveIoThread& Instance() {
 		// Guest exit can run static destructors while other guest threads are still reading.
-		// Keep the worker alive until process termination, as with the guest threads themselves.
+		// Keep the workers alive until process termination, as with the guest threads themselves.
 		static auto* instance = new ArchiveIoThread;
 		return *instance;
 	}
 
 	uint64_t Read(ArchiveReader& reader, uint64_t id, uint64_t offset, uint32_t size, void* data,
 	              bool* error) {
-		Request          request {reader, id, offset, size, data};
+		const bool       fast = size <= kFastLaneMaxBytes;
+		Request          request {reader, id, offset, size, data, !fast};
 		std::unique_lock lock(m_mutex);
-		if (m_last != nullptr) {
-			m_last->next = &request;
+		if (fast) {
+			Enqueue(m_fast_first, m_fast_last, &request);
 		} else {
-			m_first = &request;
+			Enqueue(m_bulk_first, m_bulk_last, &request);
 		}
-		m_last = &request;
 		m_wake.notify_one();
 		request.ready.wait(lock, [&] { return request.done; });
 		if (error != nullptr) {
@@ -199,12 +204,17 @@ public:
 	KYTY_CLASS_NO_COPY(ArchiveIoThread);
 
 private:
+	static constexpr uint32_t kWorkerCount      = 4;
+	static constexpr uint32_t kMaxBulkActive    = kWorkerCount - 1;
+	static constexpr uint32_t kFastLaneMaxBytes = 64u * 1024u;
+
 	struct Request {
 		ArchiveReader&          reader;
 		uint64_t                id;
 		uint64_t                offset;
 		uint32_t                size;
 		void*                   data;
+		bool                    bulk   = false;
 		Request*                next   = nullptr;
 		uint64_t                result = 0;
 		bool                    error  = false;
@@ -212,26 +222,51 @@ private:
 		std::condition_variable ready {};
 	};
 
+	static void Enqueue(Request*& first, Request*& last, Request* req) {
+		if (last != nullptr) {
+			last->next = req;
+		} else {
+			first = req;
+		}
+		last = req;
+	}
+
+	static Request* Dequeue(Request*& first, Request*& last) {
+		Request* req = first;
+		first        = req->next;
+		if (first == nullptr) {
+			last = nullptr;
+		}
+		return req;
+	}
+
 	ArchiveIoThread() {
-		std::thread([this] { Loop(); }).detach();
+		for (uint32_t i = 0; i < kWorkerCount; ++i) {
+			std::thread([this] { Loop(); }).detach();
+		}
 	}
 
 	void Loop() {
 		for (;;) {
-			Request* request;
+			Request* request = nullptr;
 			{
 				std::unique_lock lock(m_mutex);
-				m_wake.wait(lock, [this] { return m_first != nullptr; });
-				request = m_first;
-				m_first = request->next;
-				if (m_first == nullptr) {
-					m_last = nullptr;
+				m_wake.wait(lock, [this] {
+					return m_fast_first != nullptr ||
+					       (m_bulk_first != nullptr && m_bulk_active < kMaxBulkActive);
+				});
+				if (m_fast_first != nullptr) {
+					request = Dequeue(m_fast_first, m_fast_last);
+				} else {
+					request = Dequeue(m_bulk_first, m_bulk_last);
+					++m_bulk_active;
 				}
 			}
 			uint64_t result = 0;
-			bool failed = false;
+			bool     failed = false;
 			try {
-				result = request->reader.Read(request->id, request->offset, request->size, request->data);
+				result = request->reader.Read(request->id, request->offset, request->size,
+				                              request->data);
 			} catch (...) {
 				// A stray backend exception must not terminate the worker or strand
 				// waiters; report it as a read error for this request.
@@ -247,11 +282,16 @@ private:
 			}
 			{
 				std::lock_guard lock(m_mutex);
+				if (request->bulk) {
+					--m_bulk_active;
+					if (m_bulk_first != nullptr) {
+						m_wake.notify_one();
+					}
+				}
 				request->result = result;
-				// Capture the backend error on the worker before the next request can
-				// clear the shared backend state.
+				// Capture the backend error on the worker's own thread-local error slot.
 				request->error = failed;
-				request->done   = true;
+				request->done  = true;
 				// Notify before releasing the mutex: the waiting caller owns the condition
 				// variable.
 				request->ready.notify_one();
@@ -261,8 +301,11 @@ private:
 
 	std::mutex              m_mutex;
 	std::condition_variable m_wake;
-	Request*                m_first = nullptr;
-	Request*                m_last  = nullptr;
+	Request*                m_fast_first  = nullptr;
+	Request*                m_fast_last   = nullptr;
+	Request*                m_bulk_first  = nullptr;
+	Request*                m_bulk_last   = nullptr;
+	uint32_t                m_bulk_active = 0;
 };
 
 } // namespace
@@ -292,7 +335,8 @@ bool ArchiveFile::HasError() const {
 	return m_p->error;
 }
 
-void ArchiveFile::Read(void* data, uint32_t size, uint32_t* bytes_read) {
+void ArchiveFile::ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_read,
+                         bool* out_error) const {
 #if defined(KYTY_ARCHIVE_PTHREAD_CANCELLATION)
 	// A pending cancellation must not destroy the waiting request or its TLS buffer while the
 	// worker still uses them. Restore the caller's state only after the copy is complete.
@@ -301,27 +345,28 @@ void ArchiveFile::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 #endif
 	constexpr uint32_t                chunk_size = 1u << 20u;
 	thread_local std::vector<uint8_t> chunk;
-	uint32_t                          read = 0;
+	uint32_t                          read  = 0;
 	bool                              error = false;
-	if (data != nullptr && size != 0 && m_p->position < Size()) {
+	const uint64_t                    total = Size();
+	if (data != nullptr && size != 0 && offset < total) {
 		const auto requested =
-		    static_cast<uint32_t>(std::min<uint64_t>(size, Size() - m_p->position));
+		    static_cast<uint32_t>(std::min<uint64_t>(size, total - offset));
 		if (chunk.size() < std::min(chunk_size, requested)) {
 			chunk.resize(std::min(chunk_size, requested));
 		}
+		uint64_t cursor = offset;
 		while (read < requested) {
-			const auto step = std::min(chunk_size, requested - read);
+			const auto step        = std::min(chunk_size, requested - read);
 			bool       chunk_error = false;
-			const auto got  = ArchiveIoThread::Instance().Read(*m_p->reader, m_p->entry.id,
-			                                                   m_p->position, step, chunk.data(),
-			                                                   &chunk_error);
+			const auto got         = ArchiveIoThread::Instance().Read(
+			    *m_p->reader, m_p->entry.id, cursor, step, chunk.data(), &chunk_error);
 			error = error || chunk_error;
 			if (got == 0 || got > step) {
 				break;
 			}
 			std::memcpy(static_cast<uint8_t*>(data) + read, chunk.data(), got);
 			read += static_cast<uint32_t>(got);
-			m_p->position += got;
+			cursor += got;
 			if (got < step) {
 				break;
 			}
@@ -330,14 +375,23 @@ void ArchiveFile::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	if (bytes_read != nullptr) {
 		*bytes_read = read;
 	}
-	// Use the worker's per-request snapshot: the backend error state is shared
-	// and may already have been cleared by the next request on this reader.
-	// No-op reads (null, empty, or at EOF) perform no backend reads and stay
-	// error-free; ZAR never sets an error (short reads stay short).
-	m_p->error = error;
+	if (out_error != nullptr) {
+		*out_error = error;
+	}
 #if defined(KYTY_ARCHIVE_PTHREAD_CANCELLATION)
 	pthread_setcancelstate(cancellation_state, nullptr);
 #endif
+}
+
+void ArchiveFile::Read(void* data, uint32_t size, uint32_t* bytes_read) {
+	uint32_t read  = 0;
+	bool     error = false;
+	ReadAt(m_p->position, data, size, &read, &error);
+	m_p->position += read;
+	if (bytes_read != nullptr) {
+		*bytes_read = read;
+	}
+	m_p->error = error;
 }
 
 std::filesystem::path MakeArchivePath(const std::filesystem::path& archive,

@@ -69,6 +69,9 @@ public:
 	[[nodiscard]] std::optional<Times> GetTimes() const;
 
 	void Read(void* data, uint32_t size, uint32_t* bytes_read = nullptr);
+	// Stateless positional read: safe for concurrent readers without mutating Tell() or
+	// HasReadError(). Returns false only on a genuine backend/decode failure.
+	bool ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_read = nullptr) const;
 	void Write(const void* data, uint32_t size, uint32_t* bytes_written = nullptr);
 
 	// True when the last Read hit a genuine backend I/O/decode failure

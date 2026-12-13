@@ -5,6 +5,7 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -707,7 +708,41 @@ static int KYTY_SYSV_ABI UltSemaphoreDestroy(void* semaphore) {
 	return OK;
 }
 
+namespace UlObjMgr {
+
+LIB_NAME("ulobjmgr", "ulobjmgr");
+
+static std::atomic<uint32_t> g_next_ulobj_handle {1};
+
+static int KYTY_SYSV_ABI RegisterObject(void* obj, uint32_t type, uint32_t* out_handle) {
+	PRINT_NAME();
+	(void)obj;
+	(void)type;
+	if (out_handle != nullptr) {
+		auto handle = g_next_ulobj_handle.fetch_add(1, std::memory_order_relaxed);
+		if (handle == 0) {
+			handle = g_next_ulobj_handle.fetch_add(1, std::memory_order_relaxed);
+		}
+		*out_handle = handle;
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI UnregisterObject(uint32_t handle) {
+	PRINT_NAME();
+	(void)handle;
+	return OK;
+}
+
+LIB_DEFINE(InitUlObjMgr_1) {
+	LIB_FUNC("BG26hBGiNlw", RegisterObject);
+	LIB_FUNC("Smf+fUNblPc", UnregisterObject);
+}
+
+} // namespace UlObjMgr
+
 LIB_DEFINE(InitUlt_1) {
+	UlObjMgr::InitUlObjMgr_1(s);
 	LIB_FUNC("hZIg1EWGsHM", UltInitialize);
 	LIB_FUNC("d-kSG2fLrvI", UltFinalize);
 	LIB_FUNC("V2u3WLrwh64", UltUlthreadRuntimeOptParamInitialize);

@@ -49,6 +49,8 @@ constexpr auto MakeOpcodeDispatchTable() {
 	table[Pm4::IT_INDEX_BUFFER_SIZE]         = CpOpIndexBufferSize;
 	table[Pm4::IT_DISPATCH_DIRECT]           = CpOpDispatchDirect;
 	table[Pm4::IT_DISPATCH_INDIRECT]         = CpOpDispatchIndirect;
+	table[Pm4::IT_ATOMIC_GDS]                = CpOpAtomicGds;
+	table[Pm4::IT_ATOMIC_MEM]                = CpOpAtomicMem;
 	table[Pm4::IT_DRAW_INDIRECT]             = CpOpDrawIndirect;
 	table[Pm4::IT_DRAW_INDEX_INDIRECT]       = CpOpDrawIndirect;
 	table[Pm4::IT_DRAW_INDIRECT_MULTI]       = CpOpDrawIndirectMulti;
@@ -66,6 +68,7 @@ constexpr auto MakeOpcodeDispatchTable() {
 	table[Pm4::IT_WAIT_REG_MEM]              = CpOpWaitRegMem32;
 	table[Pm4::IT_INDIRECT_BUFFER]           = CpOpIndirectBuffer;
 	table[Pm4::IT_COPY_DATA]                 = CpOpCopyData;
+	table[Pm4::IT_COND_WRITE]                = CpOpCondWrite;
 	table[Pm4::IT_EVENT_WRITE]               = CpOpEventWrite;
 	table[Pm4::IT_DMA_DATA]                  = CpOpDmaData;
 	table[Pm4::IT_ACQUIRE_MEM]               = CpOpAcquireMem;
@@ -81,6 +84,7 @@ constexpr auto MakeOpcodeDispatchTable() {
 	table[Pm4::IT_SET_SH_REG_INDIRECT]       = CpOpIndirectShRegs;
 	table[Pm4::IT_SET_UCONFIG_REG_INDIRECT]  = CpOpIndirectUcRegs;
 	table[Pm4::IT_GET_LOD_STATS]             = CpOpGetLodStats;
+	table[Pm4::IT_MEM_PREFETCH]              = CpOpNop;
 	table[Pm4::IT_WAIT_REG_MEM_64]           = CpOpWaitRegMem64;
 
 	return table;
@@ -97,7 +101,8 @@ constexpr auto MakeKeepsDrawWindowTable() {
 	      Pm4::IT_NUM_INSTANCES, Pm4::IT_DRAW_INDEX_AUTO, Pm4::IT_INDIRECT_BUFFER,
 	      Pm4::IT_SET_CONTEXT_REG, Pm4::IT_SET_SH_REG, Pm4::IT_SET_UCONFIG_REG,
 	      Pm4::IT_SET_UCONFIG_REG_INDEX, Pm4::IT_SET_CONTEXT_REG_INDIRECT,
-	      Pm4::IT_SET_SH_REG_INDIRECT, Pm4::IT_SET_UCONFIG_REG_INDIRECT, Pm4::IT_PRIME_UTCL2}) {
+	      Pm4::IT_SET_SH_REG_INDIRECT, Pm4::IT_SET_UCONFIG_REG_INDIRECT, Pm4::IT_PRIME_UTCL2,
+	      Pm4::IT_MEM_PREFETCH}) {
 		table[opcode] = true;
 	}
 
@@ -109,8 +114,9 @@ constexpr auto MakeCustomOpcodeDispatchTable() {
 
 	table[Pm4::R_PUSH_MARKER]   = CpOpPushMarker;
 	table[Pm4::R_POP_MARKER]    = CpOpPopMarker;
-	table[Pm4::R_CONTEXT_STATE] = CpOpContextState;
-	table[Pm4::R_PSSR]          = CpOpPssr;
+	table[Pm4::R_CONTEXT_STATE]  = CpOpContextState;
+	table[Pm4::R_PSSR]           = CpOpPssr;
+	table[Pm4::R_FILL_BUFFER_16] = CpOpFillBuffer16;
 
 	return table;
 }

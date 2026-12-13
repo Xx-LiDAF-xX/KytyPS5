@@ -270,6 +270,7 @@ public:
 	VideoOutConfig* Get(int handle);
 	VideoOutConfig* GetByLabel(const uint64_t* label);
 	int             SetFlipMaster(int slave_handle, int master_handle);
+	int             ClearFlipMaster(int handle);
 
 	FlipQueue&               GetFlipQueue() { return m_flip_queue; }
 	Graphics::RenderContext& Renderer() const noexcept { return m_renderer; }
@@ -768,6 +769,53 @@ int VideoOutDriver::Impl::SetFlipMaster(int slave_handle, int master_handle) {
 	return OK;
 }
 
+int VideoOutDriver::Impl::ClearFlipMaster(int handle) {
+	Common::LockGuard lock(m_mutex);
+	if (!IsOpenedLocked(handle)) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+
+	for (int i = 1; i < VIDEO_OUT_NUM_MAX; i++) {
+		m_video_out_ctx[i].mutex.Lock();
+	}
+
+	int   result = OK;
+	auto& target = m_video_out_ctx[handle];
+	if (target.master != nullptr) {
+		auto* master = target.master;
+		if (target.flip_status.flipPendingNum != 0 || master->flip_status.flipPendingNum != 0) {
+			result = VIDEO_OUT_ERROR_RESOURCE_BUSY;
+		} else {
+			target.master = nullptr;
+			EXIT_IF(master->slave_count == 0);
+			master->slave_count--;
+		}
+	} else if (target.slave_count != 0) {
+		bool busy = target.flip_status.flipPendingNum != 0;
+		for (int i = 1; i < VIDEO_OUT_NUM_MAX && !busy; i++) {
+			if (m_video_out_ctx[i].master == &target &&
+			    m_video_out_ctx[i].flip_status.flipPendingNum != 0) {
+				busy = true;
+			}
+		}
+		if (busy) {
+			result = VIDEO_OUT_ERROR_RESOURCE_BUSY;
+		} else {
+			for (int i = 1; i < VIDEO_OUT_NUM_MAX; i++) {
+				if (m_video_out_ctx[i].master == &target) {
+					m_video_out_ctx[i].master = nullptr;
+				}
+			}
+			target.slave_count = 0;
+		}
+	}
+
+	for (int i = VIDEO_OUT_NUM_MAX - 1; i >= 1; i--) {
+		m_video_out_ctx[i].mutex.Unlock();
+	}
+	return result;
+}
+
 void VideoOutDriver::Impl::VblankBegin() {
 	Common::LockGuard lock(m_mutex);
 
@@ -843,6 +891,11 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		total_wait += period - (Clock::now() - frame_begin);
 		if (total_wait.count() < 0) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
+			// Bound accumulated vblank debt after a host I/O or shader-compile stall so
+			// presentation resumes smoothly instead of firing a burst of zero-sleep catch-up flips.
+			if (total_wait < -period) {
+				total_wait = -period;
+			}
 		}
 	}
 }
@@ -1195,6 +1248,22 @@ bool FlipQueue::Flip() {
 KYTY_SYSV_ABI int VideoOutSetFlipMaster(int slave_handle, int master_handle) {
 	PRINT_NAME();
 	return DriverState().SetFlipMaster(slave_handle, master_handle);
+}
+
+KYTY_SYSV_ABI int VideoOutClearFlipMaster(int handle) {
+	PRINT_NAME();
+	return DriverState().ClearFlipMaster(handle);
+}
+
+static std::atomic<int32_t> g_global_blend_space {0};
+
+KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int32_t blend_space, uint64_t flags) {
+	PRINT_NAME();
+	if (flags != 0) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+	g_global_blend_space.store(blend_space, std::memory_order_relaxed);
+	return OK;
 }
 
 KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* attribute,

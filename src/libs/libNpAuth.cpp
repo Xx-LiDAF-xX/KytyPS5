@@ -275,6 +275,16 @@ static int KYTY_SYSV_ABI NpAuthGetIdTokenV3(int req_id, const NpAuthGetIdTokenPa
 	return np_auth_complete_unavailable(request, param->user_id);
 }
 
+static int KYTY_SYSV_ABI NpAuthSetTimeout(int req_id, uint32_t /*resolve_us*/,
+                                          uint32_t /*connect_us*/, uint32_t /*send_us*/,
+                                          uint32_t /*recv_us*/) {
+	PRINT_NAME();
+	if (req_id <= 0) {
+		return NP_AUTH_ERROR_INVALID_ARGUMENT;
+	}
+	return 0;
+}
+
 LIB_DEFINE(InitNet_1_NpAuth) {
 	LIB_FUNC("6bwFkosYRQg", LibNpAuth::NpAuthCreateRequest);
 	LIB_FUNC("N+mr7GjTvr8", LibNpAuth::NpAuthCreateAsyncRequest);
@@ -284,6 +294,7 @@ LIB_DEFINE(InitNet_1_NpAuth) {
 	LIB_FUNC("gjSyfzSsDcE", LibNpAuth::NpAuthPollAsync);
 	LIB_FUNC("KI4dHLlTNl0", LibNpAuth::NpAuthGetAuthorizationCodeV3);
 	LIB_FUNC("RdsFVsgSpZY", LibNpAuth::NpAuthGetIdTokenV3);
+	LIB_FUNC("PM3IZCw-7m0", LibNpAuth::NpAuthSetTimeout);
 }
 
 } // namespace LibNpAuth

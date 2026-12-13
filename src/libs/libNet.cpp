@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -281,6 +282,26 @@ uint16_t KYTY_SYSV_ABI NetNtohs(uint16_t net16) {
 	return NetHtons(net16);
 }
 
+uint64_t KYTY_SYSV_ABI NetHtonll(uint64_t host64) {
+	return ((host64 & 0x00000000000000ffull) << 56u) |
+	       ((host64 & 0x000000000000ff00ull) << 40u) |
+	       ((host64 & 0x0000000000ff0000ull) << 24u) |
+	       ((host64 & 0x00000000ff000000ull) << 8u) |
+	       ((host64 & 0x000000ff00000000ull) >> 8u) |
+	       ((host64 & 0x0000ff0000000000ull) >> 24u) |
+	       ((host64 & 0x00ff000000000000ull) >> 40u) |
+	       ((host64 & 0xff00000000000000ull) >> 56u);
+}
+
+uint64_t KYTY_SYSV_ABI NetNtohll(uint64_t net64) {
+	return NetHtonll(net64);
+}
+
+static int KYTY_SYSV_ABI NetStubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 LIB_DEFINE(InitNet_1_Net) {
 	LIB_OBJECT("ZRAJo-A-ukc", &LibNet::g_in6addr_any);
 
@@ -325,6 +346,12 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("iWQWrwiSt8A", LibNet::NetHtons);
 	LIB_FUNC("pQGpHYopAIY", LibNet::NetNtohl);
 	LIB_FUNC("Rbvt+5Y2iEw", LibNet::NetNtohs);
+	LIB_FUNC("3CHi1K1wsCQ", LibNet::NetHtonll);
+	LIB_FUNC("tOrRi-v3AOM", LibNet::NetNtohll);
+	LIB_FUNC("k1V1djYpk7k", LibNet::NetStubOk);
+	LIB_FUNC("2eKbgcboJso", LibNet::NetStubOk);
+	LIB_FUNC("wvuUDv0jrMI", LibNet::NetStubOk);
+	LIB_FUNC("J5i3hiLJMPk", LibNet::NetStubOk);
 }
 
 } // namespace LibNet
@@ -335,6 +362,39 @@ LIB_NAME("Ssl", "Ssl");
 
 namespace Ssl = Network::Ssl;
 
+constexpr int SSL_ERROR_NOT_CONNECTED = static_cast<int>(0x80435001u);
+static std::atomic<int> g_ssl_next_conn_id {1};
+
+static int KYTY_SYSV_ABI SslCreateConnection(int /*ctx_id*/, const char* /*hostname*/,
+                                             uint32_t /*flags*/, int /*socket*/) {
+	PRINT_NAME();
+	return g_ssl_next_conn_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+static int KYTY_SYSV_ABI SslDeleteConnection(int /*conn_id*/) {
+	PRINT_NAME();
+	return OK;
+}
+
+static int KYTY_SYSV_ABI SslDisconnected() {
+	PRINT_NAME();
+	return SSL_ERROR_NOT_CONNECTED;
+}
+
+static int KYTY_SYSV_ABI SslGetSerialNumber(const void* /*cert*/, uint8_t* /*sbo*/,
+                                            size_t* sbo_len) {
+	PRINT_NAME();
+	if (sbo_len != nullptr) {
+		*sbo_len = 0;
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI SslStubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 LIB_DEFINE(InitNet_1_Ssl) {
 	LIB_FUNC("hdpVEUDFW3s", Ssl::SslInit);
 	LIB_FUNC("0K1yQ6Lv-Yc", Ssl::SslTerm);
@@ -342,6 +402,17 @@ LIB_DEFINE(InitNet_1_Ssl) {
 	LIB_FUNC("TDfQqO-gMbY", Ssl::SslGetCaCerts);
 	LIB_FUNC("qIvLs0gYxi0", Ssl::SslFreeCaCerts);
 	LIB_FUNC("-PoIzr3PEk0", Ssl::SslGetMemoryPoolStats);
+	LIB_FUNC("tuscfitnhEo", SslCreateConnection);
+	LIB_FUNC("HJ1n138CQ2g", SslDeleteConnection);
+	LIB_FUNC("zXvd6iNyfgc", SslDisconnected);
+	LIB_FUNC("jltWpVKtetg", SslDisconnected);
+	LIB_FUNC("iNjkt9Poblw", SslDisconnected);
+	LIB_FUNC("DOwXL+FQMEY", SslGetSerialNumber);
+	LIB_FUNC("QWSxBzf6lAg", SslStubOk);
+	LIB_FUNC("4O7+bRkRUe8", SslStubOk);
+	LIB_FUNC("PwsHbErG+e8", SslStubOk);
+	LIB_FUNC("TL86glUrmUw", SslStubOk);
+	LIB_FUNC("po1X86mgHDU", SslStubOk);
 }
 
 } // namespace LibSsl
@@ -403,6 +474,8 @@ LIB_DEFINE(InitNet_1_NpManager) {
 	LIB_FUNC("eQH7nWPcAgc", NpManager::NpGetState);
 	LIB_FUNC("e-ZuhGEoeC4", NpManager::NpGetNpReachabilityState);
 	LIB_FUNC("Oad3rvY-NJQ", NpManager::NpHasSignedUp);
+	LIB_FUNC("-Rjp3-YViXc", LibNet::NetStubOk);
+	LIB_FUNC("cRILAEvn+9M", LibNet::NetStubOk);
 }
 
 } // namespace LibNpManager
@@ -463,10 +536,12 @@ LIB_NAME("NpSessionSignaling", "NpSessionSignaling");
 
 constexpr int NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED     = -2141900031; /* 0x80553301 */
 constexpr int NP_SESSION_SIGNALING_ERROR_ALREADY_INITIALIZED = -2141900030; /* 0x80553302 */
+constexpr int NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND      = -2141900024; /* 0x80553308 */
 
 // While initialized, the library keeps its command event queue and both ends of its event socket
 // pair open.
-static std::array<int, 3> g_descriptors {};
+static std::array<int, 3>    g_descriptors {};
+static std::atomic<uint32_t> g_next_ctx_id {1};
 
 static int KYTY_SYSV_ABI NpSessionSignalingInitialize(void* param) {
 	PRINT_NAME();
@@ -495,9 +570,64 @@ static int KYTY_SYSV_ABI NpSessionSignalingTerminate() {
 	return OK;
 }
 
+static int KYTY_SYSV_ABI NpSessionSignalingCreateContext(const void* param, uint32_t* out_ctx_id) {
+	PRINT_NAME();
+	if (param == nullptr || out_ctx_id == nullptr) {
+		return -2141900029; /* 0x80553303 SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT */
+	}
+	*out_ctx_id = g_next_ctx_id.fetch_add(1, std::memory_order_relaxed);
+	return OK;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetConnectionInfo(uint32_t /*ctx_id*/,
+                                                             uint32_t /*conn_id*/, int /*code*/,
+                                                             void* /*info*/) {
+	PRINT_NAME();
+	return NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetConnectionStatus(uint32_t /*ctx_id*/,
+                                                               uint32_t /*conn_id*/, int* status,
+                                                               void* /*peer_addr*/,
+                                                               uint16_t* peer_port) {
+	PRINT_NAME();
+	if (status != nullptr) {
+		*status = 0;
+	}
+	if (peer_port != nullptr) {
+		*peer_port = 0;
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetLocalNetInfo(uint32_t /*ctx_id*/, void* net_info) {
+	PRINT_NAME();
+	if (net_info != nullptr) {
+		std::memset(net_info, 0, 28);
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingStubOk() {
+	PRINT_NAME();
+	return OK;
+}
+
 LIB_DEFINE(InitNet_1_NpSessionSignaling) {
 	LIB_FUNC("ysmw6J-P8Ak", NpSessionSignalingInitialize);
 	LIB_FUNC("CqJuNXo5yiM", NpSessionSignalingTerminate);
+	LIB_FUNC("GtuZGmN-tKw", NpSessionSignalingCreateContext);
+	LIB_FUNC("aBuX0PX-T7I", NpSessionSignalingCreateContext);
+	LIB_FUNC("cQkBH-pXhF0", NpSessionSignalingStubOk);
+	LIB_FUNC("Z9Q9LzQDXf0", NpSessionSignalingStubOk);
+	LIB_FUNC("r4XacqHvkn4", NpSessionSignalingStubOk);
+	LIB_FUNC("yJw2m6UWDYU", NpSessionSignalingGetConnectionInfo);
+	LIB_FUNC("n1fn2KFeLDA", NpSessionSignalingGetConnectionStatus);
+	LIB_FUNC("OTilStjd9L8", NpSessionSignalingGetLocalNetInfo);
+	LIB_FUNC("9r7dM3puxMk", NpSessionSignalingStubOk);
+	LIB_FUNC("DicBhsm2iR4", NpSessionSignalingStubOk);
+	LIB_FUNC("r8mVMwlafF8", NpSessionSignalingStubOk);
+	LIB_FUNC("dJJ0UPrrsok", NpSessionSignalingStubOk);
 }
 
 } // namespace LibNpSessionSignaling
@@ -616,25 +746,18 @@ LIB_DEFINE(InitPlatform_1_Remoteplay) {
 
 } // namespace LibRemoteplay
 
+namespace WebBrowserDialog {
+int KYTY_SYSV_ABI WebBrowserDialogInitialize();
+int KYTY_SYSV_ABI WebBrowserDialogTerminate();
+} // namespace WebBrowserDialog
+
 namespace LibWebBrowserDialog {
 
 LIB_NAME("WebBrowserDialog", "WebBrowserDialog");
 
-static int KYTY_SYSV_ABI WebBrowserDialogInitialize() {
-	PRINT_NAME();
-
-	return 0;
-}
-
-static int KYTY_SYSV_ABI WebBrowserDialogTerminate() {
-	PRINT_NAME();
-
-	return 0;
-}
-
 LIB_DEFINE(InitPlatform_1_WebBrowserDialog) {
-	LIB_FUNC("jqb7HntFQFc", LibWebBrowserDialog::WebBrowserDialogInitialize);
-	LIB_FUNC("ocHtyBwHfys", LibWebBrowserDialog::WebBrowserDialogTerminate);
+	LIB_FUNC("jqb7HntFQFc", ::Libs::WebBrowserDialog::WebBrowserDialogInitialize);
+	LIB_FUNC("ocHtyBwHfys", ::Libs::WebBrowserDialog::WebBrowserDialogTerminate);
 }
 
 } // namespace LibWebBrowserDialog
@@ -700,6 +823,7 @@ LIB_DEFINE(InitPlatform_1_GameLiveStreaming) {
 	LIB_FUNC("9yK6Fk8mKOQ", LibGameLiveStreaming::GameLiveStreamingTerminate);
 	LIB_FUNC("lK8dLBNp9OE", LibGameLiveStreaming::GameLiveStreamingGetCurrentStatus2);
 	LIB_FUNC("yeQKjHETi40", LibGameLiveStreaming::GameLiveStreamingGetSocialFeedbackMessagesCount);
+	LIB_FUNC("OIIm19xu+NM", LibNet::NetStubOk);
 }
 
 } // namespace LibGameLiveStreaming

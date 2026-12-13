@@ -1390,6 +1390,19 @@ int KYTY_SYSV_ABI SaveDataSaveIcon(const SaveDataMountPoint* mount_point,
 	return OK;
 }
 
+int KYTY_SYSV_ABI SaveDataGetProgress(float* progress) {
+	PRINT_NAME();
+	if (progress != nullptr) {
+		*progress = 1.0f;
+	}
+	return OK;
+}
+
+int KYTY_SYSV_ABI SaveDataClearProgress(int32_t /*option*/) {
+	PRINT_NAME();
+	return OK;
+}
+
 } // namespace SaveData
 
 namespace LibSaveDataNative {
@@ -1424,6 +1437,8 @@ LIB_DEFINE(InitSaveDataNative_1) {
 	LIB_FUNC("cGjO3wM3V28", ::Libs::SaveData::SaveDataLoadIcon);
 	LIB_FUNC("X4MYzukPc3g", ::Libs::SaveData::SaveDataDirNameSearch);
 	LIB_FUNC("yKDy8S5yLA0", ::Libs::SaveData::SaveDataTerminate);
+	LIB_FUNC("8EA5OMIL1lQ", ::Libs::SaveData::SaveDataGetProgress);
+	LIB_FUNC("e6y3WMBYbiM", ::Libs::SaveData::SaveDataClearProgress);
 }
 
 } // namespace LibSaveDataNative
@@ -1455,6 +1470,8 @@ LIB_DEFINE(InitSaveData_1) {
 	LIB_FUNC("cGjO3wM3V28", SaveData::SaveDataLoadIcon);
 	LIB_FUNC("X4MYzukPc3g", SaveData::SaveDataDirNameSearch);
 	LIB_FUNC("yKDy8S5yLA0", SaveData::SaveDataTerminate);
+	LIB_FUNC("8EA5OMIL1lQ", SaveData::SaveDataGetProgress);
+	LIB_FUNC("e6y3WMBYbiM", SaveData::SaveDataClearProgress);
 
 	LibSaveDataNative::InitSaveDataNative_1(s);
 }

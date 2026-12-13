@@ -442,6 +442,21 @@ int KYTY_SYSV_ABI ValidateContext(const void* context) {
 	return CheckContext(context);
 }
 
+uint8_t g_quality_8k_enabled  = 0;
+uint8_t g_specular_aa_enabled = 0;
+
+int KYTY_SYSV_ABI EnableQuality8K() {
+	std::lock_guard lock(g_mutex);
+	g_quality_8k_enabled |= 1u;
+	return OK;
+}
+
+int KYTY_SYSV_ABI EnableSpecularAA() {
+	std::lock_guard lock(g_mutex);
+	g_specular_aa_enabled |= 1u;
+	return OK;
+}
+
 } // namespace
 
 namespace Mfsr2 {
@@ -769,6 +784,10 @@ LIB_DEFINE(InitPsml_1) {
 	LIB_FUNC("GJY0MvuTcs8", ValidateContext);
 	LIB_FUNC("LXq+6mIxpCw", ValidateContext);
 	LIB_FUNC("FSGaTQze0UY", ValidateContext);
+	LIB_FUNC("DDVUyPyYHTA", GetContextRequirements);
+	LIB_FUNC("kLF7WtQ1-Dg", ValidateContext);
+	LIB_FUNC_IN("Psml_quality8K", "lcZD9tJraAw", EnableQuality8K);
+	LIB_FUNC_IN("Psml_specularAA", "xNZM9Y5lf-M", EnableSpecularAA);
 	Mfsr2::InitPsmlMfsr2_1(s);
 }
 

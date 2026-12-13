@@ -33,8 +33,7 @@ template <typename T>
 }
 
 [[nodiscard]] bool IsValidWakeAddress(const volatile void* address) {
-	return address != nullptr &&
-	       (reinterpret_cast<uintptr_t>(address) & (alignof(uint32_t) - 1u)) == 0;
+	return address != nullptr;
 }
 
 template <typename T>
@@ -248,13 +247,22 @@ int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline) {
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-	return WaitLinux(address, expected, deadline);
-#else
-	return WaitPortable(address, expected, deadline);
+	if constexpr (sizeof(T) >= sizeof(uint32_t)) {
+		return WaitLinux(address, expected, deadline);
+	}
 #endif
+	return WaitPortable(address, expected, deadline);
 }
 
 } // namespace
+
+int Wait8(volatile uint8_t* address, uint8_t expected, const uint32_t* timeout_micros) {
+	return WaitImpl(address, expected, MakeDeadline(timeout_micros));
+}
+
+int Wait16(volatile uint16_t* address, uint16_t expected, const uint32_t* timeout_micros) {
+	return WaitImpl(address, expected, MakeDeadline(timeout_micros));
+}
 
 int Wait32(volatile uint32_t* address, uint32_t expected, const uint32_t* timeout_micros) {
 	return WaitImpl(address, expected, MakeDeadline(timeout_micros));
@@ -274,7 +282,12 @@ int Wake(volatile void* address, int32_t count) {
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-	return WakeLinux(address, count);
+	if ((reinterpret_cast<uintptr_t>(address) & (alignof(uint32_t) - 1u)) == 0) {
+		const int linux_result = WakeLinux(address, count);
+		if (linux_result != OK) {
+			return linux_result;
+		}
+	}
 #endif
 	return WakePortable(address, count);
 }

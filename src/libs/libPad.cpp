@@ -149,6 +149,48 @@ static int KYTY_SYSV_ABI PadUnknownN3kSX62fgNo(uint64_t arg0, uint64_t arg1, uin
 	return OK;
 }
 
+static int KYTY_SYSV_ABI PadGetDeviceType(int handle, uint32_t* out_type) {
+	PRINT_NAME();
+	if (const auto error = Controller::PadCheckHandle(handle); error != OK) {
+		return error;
+	}
+	if (out_type != nullptr) {
+		*out_type = 0;
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PadOutputReport(int handle, const void* /*report*/, size_t /*len*/) {
+	PRINT_NAME();
+	return Controller::PadCheckHandle(handle);
+}
+
+static int KYTY_SYSV_ABI PadGetFeatureReport(int handle, void* report, size_t len) {
+	PRINT_NAME();
+	if (const auto error = Controller::PadCheckHandle(handle); error != OK) {
+		return error;
+	}
+	if (report != nullptr && len > 0) {
+		std::memset(report, 0, len);
+	}
+	return OK;
+}
+
+static int KYTY_SYSV_ABI PadSetFeatureReport(int handle, const void* /*report*/, size_t /*len*/) {
+	PRINT_NAME();
+	return Controller::PadCheckHandle(handle);
+}
+
+static int KYTY_SYSV_ABI PadReadStateExt(int handle, Controller::PadData* data) {
+	PRINT_NAME();
+	return Controller::PadReadState(handle, data);
+}
+
+static int KYTY_SYSV_ABI PadReadExt(int handle, Controller::PadData* data, int32_t num) {
+	PRINT_NAME();
+	return Controller::PadRead(handle, data, num);
+}
+
 LIB_DEFINE(InitPad_1) {
 	PRINT_NAME_ENABLE(true);
 
@@ -182,6 +224,12 @@ LIB_DEFINE(InitPad_1) {
 	LIB_FUNC("v8P+9PRqg10", Controller::PadVrControllerSetTriggerEffects);
 	LIB_FUNC("AVr6AKXGc0M", Controller::PadVrControllerGetTriggerEffectStates);
 	LIB_FUNC("OL2CJ2idmhk", Controller::PadVrControllerGetTriggerEffectStates);
+	LIB_FUNC("zBsgF0q8DIM", PadGetDeviceType);
+	LIB_FUNC("DrUu8cPrje8", PadOutputReport);
+	LIB_FUNC("PZSoY8j0Pko", PadGetFeatureReport);
+	LIB_FUNC("xqgVCEflEDY", PadSetFeatureReport);
+	LIB_FUNC("5Wf4q349s+Q", PadReadStateExt);
+	LIB_FUNC("QjwkT2Ycmew", PadReadExt);
 }
 
 namespace LibMouse {

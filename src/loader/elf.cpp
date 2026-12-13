@@ -239,6 +239,30 @@ Elf64::~Elf64() {
 	Clear();
 }
 
+bool Elf64::HasSelfSegment(uint64_t file_offset, uint64_t size) const {
+	if (m_self == nullptr) {
+		return true;
+	}
+	if (m_f == nullptr || m_self_segments == nullptr || m_phdr == nullptr || m_ehdr == nullptr) {
+		return false;
+	}
+	for (uint16_t i = 0; i < m_self->segments_num; i++) {
+		const auto& seg = m_self_segments[i];
+		if ((seg.type & 0x800u) != 0) {
+			const auto phdr_id = ((seg.type >> 20u) & 0xFFFu);
+			if (phdr_id < m_ehdr->e_phnum) {
+				const auto& phdr = m_phdr[phdr_id];
+				if (file_offset >= phdr.p_offset && file_offset < phdr.p_offset + phdr.p_filesz &&
+				    (file_offset - phdr.p_offset) + size <= seg.decompressed_size &&
+				    seg.compressed_size == seg.decompressed_size) {
+					return true;
+				}
+			}
+		}
+	}
+	return m_f->Size() >= m_self->file_size && (m_f->Size() - m_self->file_size == size);
+}
+
 void Elf64::LoadSegment(uint64_t vaddr, uint64_t file_offset, uint64_t size) {
 	EXIT_IF(m_f == nullptr);
 
@@ -307,7 +331,8 @@ bool Elf64::IsShared() const {
 }
 
 bool Elf64::IsNextGen() const {
-	return (m_ehdr->e_ident[EI_ABIVERSION] == 2);
+	const auto abiver = m_ehdr->e_ident[EI_ABIVERSION];
+	return (abiver == 2 || abiver == 3);
 }
 
 const char* Elf64::GetSectionName(int index) const {
@@ -352,7 +377,8 @@ void Elf64::DbgDump(const std::string& folder) {
 	Common::File::CreateDirectories(folder_str);
 
 	for (uint16_t i = 0; i < m_ehdr->e_phnum; i++) {
-		if (m_phdr[i].p_filesz == 0u) {
+		if (m_phdr[i].p_filesz == 0u || m_phdr[i].p_type == PT_PHDR ||
+		    !HasSelfSegment(m_phdr[i].p_offset, m_phdr[i].p_filesz)) {
 			continue;
 		}
 
@@ -496,8 +522,10 @@ bool Elf64::IsValid() const {
 		return false;
 	}
 
-	if (m_ehdr->e_ident[EI_ABIVERSION] != 0 && m_ehdr->e_ident[EI_ABIVERSION] != 2) {
-		LOGF("ehdr->e_ident[EI_ABIVERSION] (0x%x) != (0 or 2)\n", m_ehdr->e_ident[EI_ABIVERSION]);
+	if (m_ehdr->e_ident[EI_ABIVERSION] != 0 && m_ehdr->e_ident[EI_ABIVERSION] != 2 &&
+	    m_ehdr->e_ident[EI_ABIVERSION] != 3) {
+		LOGF("ehdr->e_ident[EI_ABIVERSION] (0x%x) != (0, 2, or 3)\n",
+		     m_ehdr->e_ident[EI_ABIVERSION]);
 		return false;
 	}
 
@@ -604,7 +632,8 @@ void Elf64::Save(const std::filesystem::path& file_name) {
 		SaveShdr64(f, m_ehdr->e_shoff, m_ehdr->e_shnum, m_shdr.get());
 
 		for (uint16_t i = 0; i < m_ehdr->e_phnum; i++) {
-			if (m_phdr[i].p_filesz == 0u) {
+			if (m_phdr[i].p_filesz == 0u || m_phdr[i].p_type == PT_PHDR ||
+			    !HasSelfSegment(m_phdr[i].p_offset, m_phdr[i].p_filesz)) {
 				continue;
 			}
 
