@@ -163,6 +163,54 @@ void CheckVideoReadAhead(const std::filesystem::path& root) {
 	Check(source.Stop() == 0 && memory.allocations == memory.deallocations,
 	      "stop releases all video buffers");
 }
+
+struct ReentrantStopState {
+	AvPlayerInternal* handle              = nullptr;
+	bool              saw_stop            = false;
+	Bool              active_in_callback  = 1;
+	uint64_t          time_in_callback    = 0;
+	int               stop_rc_in_callback = -1;
+};
+
+void KYTY_SYSV_ABI ReentrantStopCallback(void* p, int32_t event_id, int32_t /*source_id*/,
+                                         void* /*data*/) {
+	auto* state = static_cast<ReentrantStopState*>(p);
+	if (event_id == AVPLAYER_EVENT_STATE_STOP) {
+		state->saw_stop            = true;
+		state->active_in_callback  = AvPlayerIsActive(state->handle);
+		state->time_in_callback    = AvPlayerCurrentTime(state->handle);
+		state->stop_rc_in_callback = AvPlayerStop(state->handle);
+	}
+}
+
+void CheckStopEventReentrancyAndPreSourceActive(const std::filesystem::path& root) {
+	VideoMemory        memory;
+	ReentrantStopState cb_state;
+	AvPlayerInitData   init {};
+	init.memory_replacement      = {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	init.event_replacement       = {&cb_state, ReentrantStopCallback};
+	init.num_output_video_framebuffers = 4;
+	init.auto_start              = 1;
+
+	auto* h = AvPlayerInit(&init);
+	Check(h != nullptr, "AvPlayerInit succeeded");
+	cb_state.handle = h;
+	Check(AvPlayerIsActive(h) == 1, "AvPlayerIsActive returns 1 before AddSource");
+	Check(AvPlayerAddSource(h, "/app0/movie.m4v") == 0, "AvPlayerAddSource succeeded");
+	Check(AvPlayerSetAvSyncMode(h, 1) == 0, "AvPlayerSetAvSyncMode succeeded");
+
+	AvPlayerFrameInfoEx info {};
+	const auto          deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!cb_state.saw_stop && std::chrono::steady_clock::now() < deadline) {
+		(void)AvPlayerGetVideoDataEx(h, &info);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	Check(cb_state.saw_stop, "AVPLAYER_EVENT_STATE_STOP fired on EOF without deadlocking");
+	Check(cb_state.active_in_callback == 0, "AvPlayerIsActive is 0 inside stop callback");
+	Check(cb_state.stop_rc_in_callback == 0, "re-entrant AvPlayerStop succeeded inside callback");
+	Check(AvPlayerClose(h) == 0, "AvPlayerClose succeeded");
+	(void)root;
+}
 }
 
 int main() {
@@ -210,6 +258,7 @@ int main() {
 	}
 	content_root = root;
 	CheckVideoReadAhead(root);
+	CheckStopEventReentrancyAndPreSourceActive(root);
 	std::error_code error;
 	std::filesystem::remove_all(root, error);
 	Check(!error, "release all archive handles");

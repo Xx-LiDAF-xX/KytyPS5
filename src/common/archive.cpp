@@ -206,7 +206,7 @@ public:
 private:
 	static constexpr uint32_t kWorkerCount      = 4;
 	static constexpr uint32_t kMaxBulkActive    = kWorkerCount - 1;
-	static constexpr uint32_t kFastLaneMaxBytes = 64u * 1024u;
+	static constexpr uint32_t kFastLaneMaxBytes = 256u * 1024u;
 
 	struct Request {
 		ArchiveReader&          reader;

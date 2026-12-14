@@ -53,6 +53,10 @@ bool SysFilePread(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
 	}
 }
 
+bool SysFileCanPreadConcurrently(sys_file_t& /*f*/) {
+	return true;
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	size_t w = fwrite(data, 1, size, f.f);
 	if (bytes_written != nullptr) {

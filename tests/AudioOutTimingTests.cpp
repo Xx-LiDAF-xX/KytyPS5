@@ -21,10 +21,14 @@ void Check(bool condition, const char* message) {
 }
 
 struct Stream {
-	SDL_AudioSpec spec;
-	uint64_t      frames = 0; // Millionths of a frame retain exact simulated consumption.
-	uint64_t      updated;
+	SDL_AudioSpec        spec;
+	uint64_t             frames          = 0; // Millionths of a frame retain exact simulated consumption.
+	uint64_t             updated         = 0;
 	std::vector<uint8_t> pcm;
+	uint64_t             total_put_bytes = 0;
+	uint32_t             burst_frames    = 0; // Non-zero models discrete host WASAPI callback pulls.
+	uint64_t             burst_period_us = 10000;
+	uint64_t             next_burst_us   = 0;
 };
 
 uint64_t                             now       = 1000000;
@@ -43,8 +47,16 @@ Stream& GetStream(SDL_AudioStream* stream) {
 
 void Drain(Stream& stream) {
 	if (!stalled) {
-		const auto consumed = (now - stream.updated) * stream.spec.freq;
-		stream.frames -= std::min(stream.frames, consumed);
+		if (stream.burst_frames != 0) {
+			while (now >= stream.next_burst_us) {
+				const uint64_t pull = static_cast<uint64_t>(stream.burst_frames) * 1000000ULL;
+				stream.frames -= std::min(stream.frames, pull);
+				stream.next_burst_us += stream.burst_period_us;
+			}
+		} else {
+			const auto consumed = (now - stream.updated) * stream.spec.freq;
+			stream.frames -= std::min(stream.frames, consumed);
+		}
 	}
 	stream.updated = now;
 }
@@ -92,6 +104,7 @@ bool PutAudioStreamData(SDL_AudioStream* stream, const void* data, int bytes) {
 	auto& state = GetStream(stream);
 	const auto* pcm = static_cast<const uint8_t*>(data);
 	state.pcm.assign(pcm, pcm + bytes);
+	state.total_put_bytes += static_cast<uint64_t>(bytes);
 	Drain(state);
 	state.frames += static_cast<uint64_t>(bytes) * 1000000 /
 	                (SDL_AUDIO_BYTESIZE(state.spec.format) * state.spec.channels);
@@ -362,6 +375,35 @@ void TestLateJoiningPortPrimingInSynchronizedBatch() {
 	      "partially drained port did not realign with active batch peer");
 }
 
+void TestDiscreteWasapiBurstDrainNoSilenceInjection() {
+	Fixture    f;
+	const auto main    = f.Open(256);
+	const auto spatial = f.Open(256);
+	std::vector<float> tone(256 * 2, 0.5f);
+	Audio::OutputParam batch[] {{main, tone.data()}, {spatial, tone.data()}};
+
+	// Model Windows WASAPI shared mode pulling 480 frames (10 ms) on two phase-offset streams.
+	streams[0]->burst_frames  = 480;
+	streams[0]->next_burst_us = now + 2000;
+	streams[1]->burst_frames  = 480;
+	streams[1]->next_burst_us = now + 7000;
+
+	for (int i = 0; i < 8; i++) {
+		f.audio.AudioOutOutputs(batch, 2);
+	}
+	const auto start = now;
+	for (int i = 0; i < 3000; i++) {
+		f.audio.AudioOutOutputs(batch, 2);
+	}
+	const uint64_t expected_bytes = static_cast<uint64_t>(8 + 3000) * 256 * 2 * sizeof(float);
+	Check(streams[0]->total_put_bytes == expected_bytes &&
+	          streams[1]->total_put_bytes == expected_bytes,
+	      "discrete 10 ms WASAPI pulls triggered mid-stream silence injection");
+	Check(clears == 0, "discrete 10 ms WASAPI pulls triggered spurious stream clear");
+	Check(now - start >= 15999999 && now - start <= 16000001,
+	      "discrete 10 ms WASAPI pulls accumulated pacing drift");
+}
+
 void TestFallbackUsesEachPortsPeriod() {
 	Fixture f;
 	fail_open                     = true;
@@ -573,6 +615,7 @@ int main() {
 	TestAsyncDoesNotAccumulateDeadlines();
 	TestSynchronizedBatchAndInactivePorts();
 	TestLateJoiningPortPrimingInSynchronizedBatch();
+	TestDiscreteWasapiBurstDrainNoSilenceInjection();
 	TestFallbackUsesEachPortsPeriod();
 	TestFailedQueueUsesFallbackClock();
 	TestControllerSpeakerPacing();

@@ -117,8 +117,9 @@ private:
 		uint32_t    freq        = 0;
 		Format      format      = Format::Unknown;
 		OutputClock clock;
-		bool        queue_primed = false;
-		int         channels_num = 0;
+		bool        queue_primed           = false;
+		uint64_t    last_active_generation = 0;
+		int         channels_num           = 0;
 		int         volume[12]   = {};
 
 		SDL_AudioStream*                      stream  = nullptr;
@@ -142,6 +143,7 @@ private:
 	Common::Mutex m_mutex;
 	PortOut       m_out_ports[OUT_PORTS_MAX];
 	PortIn        m_in_ports[IN_PORTS_MAX];
+	uint64_t      m_output_generation = 0;
 
 	static bool            FormatIsFloat(Format format);
 	static bool            FormatIsStd(Format format);
@@ -156,7 +158,8 @@ private:
 	                                           std::vector<uint8_t>* buffer, float gain,
 	                                           const float* gains);
 	static bool QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
-	                          const float* gains, uint64_t peer_queued_us = 0);
+	                          const float* gains, uint64_t peer_queued_us = 0,
+	                          bool missed_submission = false);
 };
 
 static Audio* g_audio = nullptr;
@@ -366,7 +369,7 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 }
 
 bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
-                          const float* gains, uint64_t peer_queued_us) {
+                          const float* gains, uint64_t peer_queued_us, bool missed_submission) {
 	EXIT_IF(port == nullptr);
 
 	if (port->stream == nullptr || data == nullptr) {
@@ -386,10 +389,11 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		    buffer_us != 0
 		        ? static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us)
 		        : 2u;
-		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
+		min_queued_size            = prepared_size * std::clamp(buffers, 2u, 16u);
+		const uint32_t max_queued_size = min_queued_size + prepared_size;
 		const auto wait_start      = LibKernel::KernelGetProcessTime();
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
-		while (queued > static_cast<int>(min_queued_size)) {
+		while (queued > static_cast<int>(max_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
 				SDL_ClearAudioStream(port->stream);
 				port->queue_primed = false;
@@ -406,28 +410,23 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 			port->queue_primed = false;
 		}
 		const uint32_t frame_bytes = BytesPerSample(port->format) * output_channels;
-		if (peer_queued_us > 0 && port->freq != 0 && frame_bytes != 0 && queued >= 0) {
+		if ((!port->queue_primed || missed_submission) && peer_queued_us > 0 && port->freq != 0 &&
+		    frame_bytes != 0 && queued >= 0) {
 			const uint64_t peer_frames = (peer_queued_us * port->freq + 500000ULL) / 1000000ULL;
 			const uint64_t peer_bytes  = peer_frames * frame_bytes;
-			const uint32_t min_pre_bytes =
-			    min_queued_size > prepared_size ? min_queued_size - prepared_size : 0u;
-			const uint32_t target_pre_bytes = std::clamp<uint32_t>(
-			    static_cast<uint32_t>(std::min<uint64_t>(peer_bytes, min_queued_size)),
-			    min_pre_bytes, min_queued_size);
-			if (!port->queue_primed ||
-			    static_cast<uint32_t>(queued) + prepared_size <= target_pre_bytes) {
-				const uint32_t current_bytes = static_cast<uint32_t>(queued);
-				if (current_bytes < target_pre_bytes) {
-					const uint32_t pad_bytes =
-					    ((target_pre_bytes - current_bytes) / frame_bytes) * frame_bytes;
-					if (pad_bytes != 0) {
-						std::vector<uint8_t> silence(pad_bytes, 0);
-						if (!SDL_PutAudioStreamData(port->stream, silence.data(),
-						                            static_cast<int>(pad_bytes))) {
-							LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
-							port->queue_primed = false;
-							return false;
-						}
+			const uint32_t target_pre_bytes =
+			    static_cast<uint32_t>(std::min<uint64_t>(peer_bytes, min_queued_size));
+			const uint32_t current_bytes = static_cast<uint32_t>(queued);
+			if (current_bytes < target_pre_bytes) {
+				const uint32_t pad_bytes =
+				    ((target_pre_bytes - current_bytes) / frame_bytes) * frame_bytes;
+				if (pad_bytes != 0) {
+					std::vector<uint8_t> silence(pad_bytes, 0);
+					if (!SDL_PutAudioStreamData(port->stream, silence.data(),
+					                            static_cast<int>(pad_bytes))) {
+						LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
+						port->queue_primed = false;
+						return false;
 					}
 				}
 			}
@@ -462,6 +461,7 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 		if (!m_out_ports[id].used) {
 			auto& port = m_out_ports[id];
 
+			port             = {};
 			port.used        = true;
 			port.type        = type;
 			port.samples_num = samples_num;
@@ -577,6 +577,16 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 	bool                            any_device     = false;
 	uint64_t                        deadline       = 0;
 	uint64_t                        peer_queued_us = 0;
+	uint64_t                        generation     = 0;
+
+	if (blocking) {
+		for (uint32_t i = 0; i < num; i++) {
+			if (AudioOutValid(params[i].handle) && params[i].data != nullptr) {
+				generation = ++m_output_generation;
+				break;
+			}
+		}
+	}
 
 	if (blocking && num > 1) {
 		for (uint32_t i = 0; i < num; i++) {
@@ -623,15 +633,26 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 			    Controller::DualSenseHaptics::UsesBluetooth(port.haptics);
 		}
 		if (controller_queued_us == 0) {
+			bool missed_submission = false;
+			if (params[i].data != nullptr) {
+				if (blocking && generation != 0) {
+					missed_submission = (port.last_active_generation == 0) ||
+					                    (port.last_active_generation + 1 != generation);
+					port.last_active_generation = generation;
+				} else {
+					port.last_active_generation = 0;
+				}
+			}
 			// No DualSense took it (e.g. it was unplugged); a pad speaker port plays on the main
 			// output instead, and a vibration port has none.
 			if (QueueSdlAudio(&port, params[i].data, blocking, gain, params[i].gains,
-			                  peer_queued_us)) {
+			                  peer_queued_us, missed_submission)) {
 				any_device = true;
 				paced[i]   = port.queue_primed;
 			}
 		} else {
-			port.queue_primed = false;
+			port.queue_primed           = false;
+			port.last_active_generation = 0;
 			// Bluetooth HID has its own sender. Let the sample clock pace a batch
 			// without another audio device, instead of waiting on the HID queue.
 			if (port.type == AUDIO_OUT_PORT_TYPE_PADSPK && !controller_uses_bluetooth) {
@@ -1120,6 +1141,12 @@ int KYTY_SYSV_ABI AudioInOpen(int user_id, int type, int index, uint32_t len,
 
 int KYTY_SYSV_ABI AudioInHqOpen(int user_id, int type, int index, uint32_t len,
                                 uint32_t freq, uint32_t param) {
+	PRINT_NAME();
+	return OpenPort(user_id, type, index, len, freq, param, true);
+}
+
+int KYTY_SYSV_ABI AudioInAsyncOpen(int user_id, int type, int index, uint32_t len,
+                                   uint32_t freq, uint32_t param) {
 	PRINT_NAME();
 	return OpenPort(user_id, type, index, len, freq, param, true);
 }

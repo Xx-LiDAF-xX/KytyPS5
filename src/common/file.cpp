@@ -234,6 +234,16 @@ bool File::ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_re
 	return false;
 }
 
+bool File::CanReadAtConcurrently() const {
+	if (IsInvalid()) {
+		return false;
+	}
+	if (m_p->archive != nullptr) {
+		return true;
+	}
+	return m_p->f != nullptr && SysFileCanPreadConcurrently(*m_p->f);
+}
+
 bool File::HasReadError() const {
 	EXIT_IF(IsInvalid());
 	return m_p->archive != nullptr && m_p->archive->HasError();

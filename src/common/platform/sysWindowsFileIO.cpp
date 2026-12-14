@@ -16,10 +16,11 @@
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
-	HANDLE         handle       = INVALID_HANDLE_VALUE;
-	HANDLE         pread_handle = INVALID_HANDLE_VALUE;
-	std::once_flag pread_once;
-	std::mutex     pread_fallback_mutex;
+	HANDLE                handle       = INVALID_HANDLE_VALUE;
+	HANDLE                pread_handle = INVALID_HANDLE_VALUE;
+	std::filesystem::path path;
+	std::once_flag        pread_once;
+	std::mutex            pread_fallback_mutex;
 };
 
 // IWYU pragma: no_include <fileapi.h>
@@ -53,7 +54,23 @@ struct ThreadOverlappedEvent {
 	}
 };
 
+HANDLE EnsurePreadHandle(sys_file_t& f) {
+	std::call_once(f.pread_once, [&f] {
+		f.pread_handle = ReOpenFile(f.handle, GENERIC_READ, FILE_SHARE_POSIX, FILE_FLAG_OVERLAPPED);
+		if (f.pread_handle == INVALID_HANDLE_VALUE && !f.path.empty()) {
+			f.pread_handle = CreateFileW(f.path.c_str(), GENERIC_READ, FILE_SHARE_POSIX, nullptr,
+			                             OPEN_EXISTING,
+			                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+		}
+	});
+	return f.pread_handle;
+}
+
 } // namespace
+
+bool SysFileCanPreadConcurrently(sys_file_t& f) {
+	return EnsurePreadHandle(f) != INVALID_HANDLE_VALUE;
+}
 
 bool SysFilePread(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
                   uint32_t* bytes_read) {
@@ -64,11 +81,9 @@ bool SysFilePread(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
 		return true;
 	}
 
-	std::call_once(f.pread_once, [&f] {
-		f.pread_handle = ReOpenFile(f.handle, GENERIC_READ, FILE_SHARE_POSIX, FILE_FLAG_OVERLAPPED);
-	});
+	const HANDLE pread_handle = EnsurePreadHandle(f);
 
-	if (f.pread_handle != INVALID_HANDLE_VALUE) {
+	if (pread_handle != INVALID_HANDLE_VALUE) {
 		thread_local ThreadOverlappedEvent tls_event;
 		if (tls_event.handle != nullptr) {
 			ResetEvent(tls_event.handle);
@@ -78,10 +93,10 @@ bool SysFilePread(void* data, uint32_t size, uint64_t offset, sys_file_t& f,
 			ov.hEvent     = tls_event.handle;
 
 			DWORD r   = 0;
-			BOOL  ok  = ReadFile(f.pread_handle, data, size, nullptr, &ov);
+			BOOL  ok  = ReadFile(pread_handle, data, size, &r, &ov);
 			DWORD err = ok != 0 ? DWORD {ERROR_SUCCESS} : GetLastError();
-			if (ok != 0 || err == ERROR_IO_PENDING) {
-				ok  = GetOverlappedResult(f.pread_handle, &ov, &r, TRUE);
+			if (ok == 0 && err == ERROR_IO_PENDING) {
+				ok  = GetOverlappedResult(pread_handle, &ov, &r, TRUE);
 				err = ok != 0 ? ERROR_SUCCESS : GetLastError();
 			}
 			if (bytes_read != nullptr) {
@@ -124,6 +139,7 @@ static sys_file_t* OpenHostFile(const std::filesystem::path& file_name, DWORD ac
 	}
 	auto* out   = new sys_file_t {};
 	out->handle = handle;
+	out->path   = file_name;
 	return out;
 }
 

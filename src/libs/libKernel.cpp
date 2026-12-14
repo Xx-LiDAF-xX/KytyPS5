@@ -3211,14 +3211,27 @@ static bool kernel_aio_is_valid_id(int32_t id) {
 }
 
 static int32_t kernel_aio_allocate_id() {
-	for (int32_t attempt = 0; attempt < KERNEL_AIO_MAX_QUEUE * 2; ++attempt) {
+	constexpr uint32_t kSlotCount = static_cast<uint32_t>(KERNEL_AIO_MAX_QUEUE - 1);
+	// Pass 1: claim a genuinely free slot (state == 0).
+	for (uint32_t attempt = 0; attempt < kSlotCount; ++attempt) {
 		const auto sequence = g_kernel_aio_next_id.fetch_add(1, std::memory_order_relaxed);
 		const auto id =
-		    static_cast<int32_t>(((static_cast<uint32_t>(sequence) - 1u) %
-		                          static_cast<uint32_t>(KERNEL_AIO_MAX_QUEUE - 1)) +
-		                         1u);
+		    static_cast<int32_t>(((static_cast<uint32_t>(sequence) - 1u) % kSlotCount) + 1u);
+		int32_t expected = 0;
+		if (g_kernel_aio_state[id].compare_exchange_strong(expected, KERNEL_AIO_STATE_PROCESSING,
+		                                                   std::memory_order_acq_rel)) {
+			return id;
+		}
+	}
+	// Pass 2: if all slots are occupied (e.g. caller leaked deleted IDs), only recycle slots
+	// whose completion has already been observed via poll/wait (KERNEL_AIO_STATE_NOTIFIED).
+	// Never steal PROCESSING or unnotified COMPLETED/ABORTED slots.
+	for (uint32_t attempt = 0; attempt < kSlotCount; ++attempt) {
+		const auto sequence = g_kernel_aio_next_id.fetch_add(1, std::memory_order_relaxed);
+		const auto id =
+		    static_cast<int32_t>(((static_cast<uint32_t>(sequence) - 1u) % kSlotCount) + 1u);
 		auto cur = g_kernel_aio_state[id].load(std::memory_order_acquire);
-		if (cur == KERNEL_AIO_STATE_PROCESSING) {
+		if ((cur & KERNEL_AIO_STATE_NOTIFIED) == 0) {
 			continue;
 		}
 		if (g_kernel_aio_state[id].compare_exchange_strong(cur, KERNEL_AIO_STATE_PROCESSING,
@@ -3232,8 +3245,11 @@ static int32_t kernel_aio_allocate_id() {
 class KernelAioPool {
 public:
 	struct Batch {
-		int32_t                         submit_id = 0;
-		bool                            is_write  = false;
+		int32_t                         submit_id  = 0;
+		bool                            is_write   = false;
+		bool                            fast       = false;
+		size_t                          prio_idx   = 0;
+		size_t                          next_index = 0;
 		std::vector<KernelAioRwRequest> items;
 	};
 
@@ -3244,9 +3260,14 @@ public:
 
 	void Submit(int32_t prio, Batch batch) {
 		const size_t idx = static_cast<size_t>(std::clamp(prio, 0, 3));
+		batch.prio_idx   = idx;
 		{
 			std::lock_guard lock(m_mutex);
-			m_queues[idx].push_back(std::move(batch));
+			if (batch.fast) {
+				m_fast_queues[idx].push_back(std::move(batch));
+			} else {
+				m_bulk_queues[idx].push_back(std::move(batch));
+			}
 		}
 		m_work_cv.notify_one();
 	}
@@ -3262,12 +3283,32 @@ public:
 	}
 
 private:
-	static constexpr size_t kWorkerCount = 4;
+	static constexpr size_t kWorkerCount   = 6;
+	static constexpr size_t kMaxBulkActive = 4;
 
 	KernelAioPool() {
 		for (size_t i = 0; i < kWorkerCount; ++i) {
 			std::thread([this] { WorkerLoop(); }).detach();
 		}
+	}
+
+	[[nodiscard]] bool HasFastWorkLocked() const {
+		return !m_fast_queues[3].empty() || !m_fast_queues[2].empty() ||
+		       !m_fast_queues[1].empty() || !m_fast_queues[0].empty();
+	}
+
+	[[nodiscard]] bool HasBulkWorkLocked() const {
+		return !m_bulk_queues[3].empty() || !m_bulk_queues[2].empty() ||
+		       !m_bulk_queues[1].empty() || !m_bulk_queues[0].empty();
+	}
+
+	[[nodiscard]] bool HasHigherBulkWorkLocked(size_t prio_idx) const {
+		for (size_t p = prio_idx + 1; p < m_bulk_queues.size(); ++p) {
+			if (!m_bulk_queues[p].empty()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	void WorkerLoop() {
@@ -3276,20 +3317,35 @@ private:
 			{
 				std::unique_lock lock(m_mutex);
 				m_work_cv.wait(lock, [this] {
-					return !m_queues[3].empty() || !m_queues[2].empty() || !m_queues[1].empty() ||
-					       !m_queues[0].empty();
+					return HasFastWorkLocked() ||
+					       (m_bulk_active < kMaxBulkActive && HasBulkWorkLocked());
 				});
+				bool picked = false;
 				for (int p = 3; p >= 0; --p) {
-					auto& q = m_queues[static_cast<size_t>(p)];
+					auto& q = m_fast_queues[static_cast<size_t>(p)];
 					if (!q.empty()) {
 						batch = std::move(q.front());
 						q.pop_front();
+						picked = true;
 						break;
+					}
+				}
+				if (!picked) {
+					for (int p = 3; p >= 0; --p) {
+						auto& q = m_bulk_queues[static_cast<size_t>(p)];
+						if (!q.empty()) {
+							batch = std::move(q.front());
+							q.pop_front();
+							++m_bulk_active;
+							break;
+						}
 					}
 				}
 			}
 
-			for (const auto& item: batch.items) {
+			bool yielded = false;
+			while (batch.next_index < batch.items.size()) {
+				const auto& item = batch.items[batch.next_index];
 				std::atomic_ref(item.result->state)
 				    .store(static_cast<uint32_t>(KERNEL_AIO_STATE_PROCESSING),
 				           std::memory_order_release);
@@ -3304,21 +3360,47 @@ private:
 				    .store(static_cast<uint32_t>(result < 0 ? KERNEL_AIO_STATE_ABORTED
 				                                            : KERNEL_AIO_STATE_COMPLETED),
 				           std::memory_order_release);
+				++batch.next_index;
+
+				// Yield multi-item low-priority bulk batches between items if a high-priority
+				// or fast-lane audio batch arrived while this item was in flight.
+				if (!batch.fast && batch.next_index < batch.items.size()) {
+					std::lock_guard lock(m_mutex);
+					if (HasFastWorkLocked() || HasHigherBulkWorkLocked(batch.prio_idx)) {
+						m_bulk_queues[batch.prio_idx].push_front(std::move(batch));
+						--m_bulk_active;
+						m_work_cv.notify_one();
+						yielded = true;
+						break;
+					}
+				}
 			}
 
-			{
-				std::lock_guard lock(m_mutex);
-				g_kernel_aio_state[batch.submit_id].store(KERNEL_AIO_STATE_COMPLETED,
-				                                          std::memory_order_release);
+			if (!yielded) {
+				bool notify_bulk = false;
+				{
+					std::lock_guard lock(m_mutex);
+					if (!batch.fast) {
+						--m_bulk_active;
+						notify_bulk = HasBulkWorkLocked();
+					}
+					g_kernel_aio_state[batch.submit_id].store(KERNEL_AIO_STATE_COMPLETED,
+					                                          std::memory_order_release);
+				}
+				if (notify_bulk) {
+					m_work_cv.notify_one();
+				}
+				m_done_cv.notify_all();
 			}
-			m_done_cv.notify_all();
 		}
 	}
 
-	std::mutex                              m_mutex;
-	std::condition_variable                 m_work_cv;
-	std::condition_variable                 m_done_cv;
-	std::array<std::deque<Batch>, 4>        m_queues;
+	std::mutex                       m_mutex;
+	std::condition_variable          m_work_cv;
+	std::condition_variable          m_done_cv;
+	size_t                           m_bulk_active = 0;
+	std::array<std::deque<Batch>, 4> m_fast_queues;
+	std::array<std::deque<Batch>, 4> m_bulk_queues;
 };
 
 static int SubmitKernelAioBatch(KernelAioRwRequest* req, int32_t size, int32_t prio, int32_t* id,
@@ -3346,11 +3428,14 @@ static int SubmitKernelAioBatch(KernelAioRwRequest* req, int32_t size, int32_t p
 	batch.submit_id = submit_id;
 	batch.is_write  = is_write;
 	batch.items.reserve(static_cast<size_t>(size));
+	uint64_t total_bytes = 0;
 	for (int32_t i = 0; i < size; i++) {
 		std::atomic_ref(req[i].result->state)
 		    .store(static_cast<uint32_t>(KERNEL_AIO_STATE_SUBMITTED), std::memory_order_release);
+		total_bytes += static_cast<uint64_t>(req[i].nbyte);
 		batch.items.push_back(req[i]);
 	}
+	batch.fast = (prio >= 3) || (total_bytes <= 256u * 1024u);
 
 	*id = submit_id;
 	KernelAioPool::Instance().Submit(prio, std::move(batch));

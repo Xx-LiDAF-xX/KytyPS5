@@ -115,6 +115,14 @@ void PackageSource::CheckedRange(int64_t offset, uint64_t size, int64_t length) 
 
 void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const {
 	CheckedRange(offset, size, m_length);
+	if (size == 0) {
+		return;
+	}
+	// Serialize physical transfers per package file so concurrent workers coalesce
+	// sequential bursts without thrashing mechanical external USB HDD heads; CPU
+	// Kraken decompression runs unlocked outside this transfer.
+	std::lock_guard<std::mutex> ioLock(m_readMutex);
+	m_physicalReads.fetch_add(1, std::memory_order_relaxed);
 	uint8_t* out = static_cast<uint8_t*>(data);
 	uint64_t done = 0;
 	while (done < size) {

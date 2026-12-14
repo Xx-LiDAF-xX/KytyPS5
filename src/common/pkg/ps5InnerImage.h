@@ -76,6 +76,12 @@ public:
 	[[nodiscard]] const UBlock& GetBlock(size_t index) const;
 	[[nodiscard]] size_t FindBlock(int64_t logical) const;
 
+	// Reads raw compressed/stored bytes directly from the underlying outer PFS image.
+	void ReadRawAt(void* data, uint64_t size, int64_t onDiskOffset) const;
+	// Decodes a block from a caller-supplied pre-fetched compressed/stored payload.
+	void DecodeBlockFromPayload(size_t index, std::span<const uint8_t> payload,
+	                            std::span<uint8_t> destination) const;
+
 	// Decode state of one thread: the last decoded block and its stored payload.
 	class BlockReader {
 	public:

@@ -901,8 +901,9 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 		return static_cast<int64_t>(nbytes);
 	}
 
-	const bool serialize_writable = file->writable.load(std::memory_order_acquire);
-	if (serialize_writable) {
+	const bool serialize_read =
+	    file->writable.load(std::memory_order_acquire) || !file->f.CanReadAtConcurrently();
+	if (serialize_read) {
 		file->mutex.Lock();
 	}
 
@@ -921,7 +922,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 	}
 
-	if (serialize_writable) {
+	if (serialize_read) {
 		file->mutex.Unlock();
 	}
 
@@ -1001,13 +1002,14 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		return static_cast<int64_t>(total);
 	}
 
-	const bool serialize_writable = file->writable.load(std::memory_order_acquire);
-	if (serialize_writable) {
+	const bool serialize_read =
+	    file->writable.load(std::memory_order_acquire) || !file->f.CanReadAtConcurrently();
+	if (serialize_read) {
 		file->mutex.Lock();
 	}
 
 	if (file->f.IsInvalid()) {
-		if (serialize_writable) {
+		if (serialize_read) {
 			file->mutex.Unlock();
 		}
 		return KERNEL_ERROR_EIO;
@@ -1040,7 +1042,7 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		}
 	}
 
-	if (serialize_writable) {
+	if (serialize_read) {
 		file->mutex.Unlock();
 	}
 	if (read_failed) {

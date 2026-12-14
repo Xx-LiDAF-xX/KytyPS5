@@ -586,8 +586,13 @@ void Ps5InnerImage::BlockReader::LoadBlock(size_t index) {
 	m_cachedIndex = index;
 }
 
-void Ps5InnerImage::BlockReader::DecodeBlock(size_t index, std::span<uint8_t> destination) {
-	const UBlock& block = m_owner.GetBlock(index);
+void Ps5InnerImage::ReadRawAt(void* data, uint64_t size, int64_t onDiskOffset) const {
+	m_image.ReadExactAt(data, size, onDiskOffset);
+}
+
+void Ps5InnerImage::DecodeBlockFromPayload(size_t index, std::span<const uint8_t> payload,
+                                           std::span<uint8_t> destination) const {
+	const UBlock& block = GetBlock(index);
 	if (destination.size() != block.uncompressed) {
 		PkgFail(PkgError::Corrupt, "The destination does not match the inner block size.");
 	}
@@ -596,13 +601,12 @@ void Ps5InnerImage::BlockReader::DecodeBlock(size_t index, std::span<uint8_t> de
 		std::fill(destination.begin(), destination.end(), uint8_t{0});
 		return;
 	}
-	if (m_payload.size() != block.compressed) {
-		m_payload.resize(block.compressed);
+	if (payload.size() != block.compressed) {
+		PkgFail(PkgError::Corrupt, "The compressed payload size does not match the inner block.");
 	}
-	m_owner.m_image.ReadExactAt(m_payload.data(), m_payload.size(), block.onDisk);
-	if (m_payload.size() == destination.size()) {
+	if (payload.size() == destination.size()) {
 		// Stored block (including blocks marked Kraken but kept raw).
-		std::copy(m_payload.begin(), m_payload.end(), destination.begin());
+		std::copy(payload.begin(), payload.end(), destination.begin());
 		return;
 	}
 	// Kraken block: decode with the verified general single-chunk path. Any
@@ -614,8 +618,21 @@ void Ps5InnerImage::BlockReader::DecodeBlock(size_t index, std::span<uint8_t> de
 	    std::to_string(block.compressed) + " -> " + std::to_string(block.uncompressed) +
 	    " bytes, flags " + Hex(block.flags) + ", evenComp " +
 	    std::to_string(block.evenComp);
-	KrakenDispatch::DecodeKrakenBlock(m_payload, block.uncompressed, block.evenComp,
+	KrakenDispatch::DecodeKrakenBlock(payload, block.uncompressed, block.evenComp,
 	                                  block.flags, destination, context);
+}
+
+void Ps5InnerImage::BlockReader::DecodeBlock(size_t index, std::span<uint8_t> destination) {
+	const UBlock& block = m_owner.GetBlock(index);
+	if (block.compressed == 0) {
+		m_owner.DecodeBlockFromPayload(index, {}, destination);
+		return;
+	}
+	if (m_payload.size() != block.compressed) {
+		m_payload.resize(block.compressed);
+	}
+	m_owner.ReadRawAt(m_payload.data(), m_payload.size(), block.onDisk);
+	m_owner.DecodeBlockFromPayload(index, m_payload, destination);
 }
 
 } // namespace Common::Pkg

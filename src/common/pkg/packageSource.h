@@ -14,9 +14,11 @@
 #include "common/common.h"
 #include "common/pkg/packageError.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,9 @@ public:
 
 	[[nodiscard]] int64_t Length() const { return m_length; }
 	[[nodiscard]] const std::filesystem::path& Path() const { return m_path; }
+	[[nodiscard]] uint64_t PhysicalReadCount() const noexcept {
+		return m_physicalReads.load(std::memory_order_relaxed);
+	}
 
 	// Reads exactly `size` bytes at `offset` into `data`. Throws PkgException
 	// on out-of-range access or short I/O. Thread-safe: never mutates a shared
@@ -66,6 +71,8 @@ private:
 #endif
 	std::filesystem::path m_path;
 	int64_t m_length = 0;
+	mutable std::mutex m_readMutex;
+	mutable std::atomic<uint64_t> m_physicalReads {0};
 };
 
 } // namespace Common::Pkg

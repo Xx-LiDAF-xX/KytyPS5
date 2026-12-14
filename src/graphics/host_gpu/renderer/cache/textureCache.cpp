@@ -478,6 +478,8 @@ void TextureCache::ArmPendingReadWatchers() {
 		if (image->IsMaybeCpuDirty()) {
 			TrackImage(id);
 			image->ResolveMaybeCpuHash(image->HashGuestEdges());
+		} else if (image->head_hash != 0 || image->tail_hash != 0) {
+			TrackImage(id);
 		}
 		if (image->SafeToDownload()) {
 			TrackImageRead(id);
@@ -2136,6 +2138,8 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 			if (image.IsMaybeCpuDirty()) {
 				TrackImage(id);
 				(void)image.ResolveMaybeCpuHash(image.HashGuestEdges());
+			} else if (image.head_hash != 0 || image.tail_hash != 0) {
+				TrackImage(id);
 			}
 			if (image.SafeToDownload()) {
 				const auto scratch_size = Common::AlignUp(range.size, 4);
@@ -2471,10 +2475,8 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 		const auto image_end   = owner.info.data.End();
 		if (page_end < image_end) {
 			UntrackImageHead(id);
-			owner.MarkMaybeCpuDirty();
 		} else if (image_begin < page_begin) {
 			UntrackImageTail(id);
-			owner.MarkMaybeCpuDirty();
 		} else {
 			MarkAsMaybeDirty(id, owner);
 		}

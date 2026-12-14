@@ -971,7 +971,7 @@ public:
 		if (out == nullptr) {
 			return false;
 		}
-		std::lock_guard lock(mutex);
+		std::unique_lock lock(mutex);
 		if (state != State::Playing || !video_id) {
 			return false;
 		}
@@ -1002,9 +1002,16 @@ public:
 			return now == 0 || candidate.info.time_stamp + candidate.timestamp_offset <= now + 8;
 		});
 		if (!frame) {
+			bool                   emit_stop  = false;
+			AvPlayerEventReplacement stop_event {};
 			if (DrainedNoLock() && state == State::Playing) {
-				state = State::Stopped;
-				emit_event(event, AVPLAYER_EVENT_STATE_STOP);
+				state      = State::Stopped;
+				stop_event = event;
+				emit_stop  = true;
+			}
+			lock.unlock();
+			if (emit_stop) {
+				emit_event(stop_event, AVPLAYER_EVENT_STATE_STOP);
 			}
 			return false;
 		}
@@ -1023,16 +1030,23 @@ public:
 		if (out == nullptr) {
 			return false;
 		}
-		std::lock_guard lock(mutex);
+		std::unique_lock lock(mutex);
 		if (paused || state != State::Playing || !audio_id ||
 		    trick_speed != AVPLAYER_TRICK_SPEED_NORMAL) {
 			return false;
 		}
 		auto frame = audio_frames.TryPop();
 		if (!frame) {
+			bool                     emit_stop  = false;
+			AvPlayerEventReplacement stop_event {};
 			if (DrainedNoLock() && state == State::Playing) {
-				state = State::Stopped;
-				emit_event(event, AVPLAYER_EVENT_STATE_STOP);
+				state      = State::Stopped;
+				stop_event = event;
+				emit_stop  = true;
+			}
+			lock.unlock();
+			if (emit_stop) {
+				emit_event(stop_event, AVPLAYER_EVENT_STATE_STOP);
 			}
 			return false;
 		}
@@ -2136,7 +2150,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetAudioData(AvPlayerInternal* h, AvPlayerFrameInfo* 
 }
 Bool KYTY_SYSV_ABI AvPlayerIsActive(AvPlayerInternal* h) {
 	PRINT_NAME();
-	return h != nullptr && h->source != nullptr && h->source->Active() ? 1 : 0;
+	return h != nullptr && (h->source == nullptr || h->source->Active()) ? 1 : 0;
 }
 uint64_t KYTY_SYSV_ABI AvPlayerCurrentTime(AvPlayerInternal* h) {
 	PRINT_NAME();

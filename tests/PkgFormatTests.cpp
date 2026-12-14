@@ -150,6 +150,7 @@ int Run() {
 		std::vector<uint8_t> payload = {'H', 'e', 'l', 'l', 'o', '!'};
 		WriteFile(path, payload);
 		auto source = PackageSource::Open(path, nullptr);
+		const auto* sourceRaw = source.get();
 		PfsExtent extent;
 		extent.logical = 0;
 		extent.size = payload.size();
@@ -160,8 +161,11 @@ int Run() {
 		auto entry = reader.Find("eboot.bin");
 		Check(entry.has_value(), "reader finds eboot");
 		std::vector<uint8_t> out(6, 0);
+		const uint64_t readsBefore = sourceRaw->PhysicalReadCount();
 		uint64_t got = reader.Read(entry->id, 0, 6, out.data());
 		Check(got == 6, "stored read full count");
+		Check(sourceRaw->PhysicalReadCount() == readsBefore + 1,
+		      "stored read performs one physical read");
 		Check(out == payload, "stored read bytes match");
 		Check(!reader.HasError(), "stored read sets no error");
 		// EOF returns 0 without error.

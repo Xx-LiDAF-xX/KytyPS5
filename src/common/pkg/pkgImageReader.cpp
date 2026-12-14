@@ -86,19 +86,25 @@ void PkgImageReader::PrintStats() const {
 	std::fflush(stdout);
 }
 
-std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t index, bool readAhead) {
+std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlockWithPayload(
+    size_t index, std::span<const uint8_t> preloadedPayload, bool hasPreloaded, bool readAhead) {
 	// The decoder runs only when the shared cache misses; a fresh BlockReader is
 	// created per decode so concurrent decodes of different blocks never share
 	// scratch state. The cache bounds how many of these run at once.
 	const PkgBlockKey key {m_packageId, static_cast<uint64_t>(index)};
-	auto lookup = m_blockCache->GetOrDecode(key, [this, index]() -> PkgBlockCache::Block {
-		auto data = std::make_shared<std::vector<uint8_t>>(m_image->GetBlock(index).uncompressed);
-		if (!data->empty()) {
-			auto reader = m_image->CreateReader();
-			reader.DecodeBlock(index, *data);
-		}
-		return data;
-	});
+	auto lookup = m_blockCache->GetOrDecode(
+	    key, [this, index, preloadedPayload, hasPreloaded]() -> PkgBlockCache::Block {
+		    auto data = std::make_shared<std::vector<uint8_t>>(m_image->GetBlock(index).uncompressed);
+		    if (!data->empty()) {
+			    if (hasPreloaded) {
+				    m_image->DecodeBlockFromPayload(index, preloadedPayload, *data);
+			    } else {
+				    auto reader = m_image->CreateReader();
+				    reader.DecodeBlock(index, *data);
+			    }
+		    }
+		    return data;
+	    });
 
 	if (lookup.hit) {
 		m_stats.hits.fetch_add(1, std::memory_order_relaxed);
@@ -120,12 +126,12 @@ std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t inde
 	return std::move(lookup.data);
 }
 
-void PkgImageReader::Prefetch(size_t index) {
-	(void)GetBlock(index, true);
+std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t index, bool readAhead) {
+	return GetBlockWithPayload(index, {}, false, readAhead);
 }
 
-void PkgImageReader::SchedulePrefetch(size_t index) {
-	const PkgBlockKey key {m_packageId, static_cast<uint64_t>(index)};
+void PkgImageReader::SchedulePrefetch(PrefetchItem item) {
+	const PkgBlockKey key {m_packageId, static_cast<uint64_t>(item.index)};
 	if (m_blockCache && m_blockCache->IsResidentOrInFlight(key)) {
 		return;
 	}
@@ -134,42 +140,54 @@ void PkgImageReader::SchedulePrefetch(size_t index) {
 		if (m_stopPrefetch) {
 			return;
 		}
-		if (std::find(m_prefetchQueue.begin(), m_prefetchQueue.end(), index) !=
-		    m_prefetchQueue.end()) {
-			return;
+		for (auto& existing: m_prefetchQueue) {
+			if (existing.index == item.index) {
+				if (!existing.rawBuffer && item.rawBuffer) {
+					existing = std::move(item);
+				}
+				return;
+			}
 		}
-		constexpr size_t kMaxQueuedPrefetches = 4;
+		constexpr size_t kMaxQueuedPrefetches = 8;
 		if (m_prefetchQueue.size() >= kMaxQueuedPrefetches) {
 			m_prefetchQueue.pop_front();
 		}
-		m_prefetchQueue.push_back(index);
+		m_prefetchQueue.push_back(std::move(item));
 	}
 	m_prefetchCv.notify_one();
 }
 
 void PkgImageReader::PrefetchLoop() {
 	for (;;) {
-		size_t index = 0;
+		PrefetchItem item;
 		{
 			std::unique_lock lock(m_readAheadMutex);
 			m_prefetchCv.wait(lock, [this] { return m_stopPrefetch || !m_prefetchQueue.empty(); });
 			if (m_stopPrefetch) {
 				return;
 			}
-			index = m_prefetchQueue.front();
+			item = std::move(m_prefetchQueue.front());
 			m_prefetchQueue.pop_front();
 		}
-		// When multiple demand reads are already waiting on storage (e.g. random streaming burst
-		// on an external USB/HDD), skip speculative I/O rather than competing with demand reads.
-		if (m_activeDemandReads.load(std::memory_order_relaxed) >= 2u) {
+		// Preloaded slices require zero disk I/O and can decode immediately in RAM;
+		// disk-backed speculative prefetch yields when multiple demand reads compete.
+		if (!item.rawBuffer && m_activeDemandReads.load(std::memory_order_relaxed) >= 2u) {
 			continue;
 		}
-		const PkgBlockKey key {m_packageId, static_cast<uint64_t>(index)};
+		const PkgBlockKey key {m_packageId, static_cast<uint64_t>(item.index)};
 		if (m_blockCache && m_blockCache->IsResidentOrInFlight(key)) {
 			continue;
 		}
 		try {
-			Prefetch(index);
+			if (item.rawBuffer) {
+				(void)GetBlockWithPayload(
+				    item.index,
+				    std::span<const uint8_t>(item.rawBuffer->data() + item.sliceOffset,
+				                             item.sliceSize),
+				    true, true);
+			} else {
+				(void)GetBlock(item.index, true);
+			}
 		} catch (...) {
 		}
 	}
@@ -328,8 +346,118 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 	};
 
 	try {
+		bool sequential = false;
+		{
+			std::lock_guard lock(m_readAheadMutex);
+			auto            it = m_cursors.find(id);
+			sequential = (it != m_cursors.end() && it->second == static_cast<uint64_t>(begin)) ||
+			             (offset == 0 && count >= 64u * 1024u);
+			m_cursors[id] = static_cast<uint64_t>(end);
+		}
+
 		{
 			ScopedDemandRead active(m_activeDemandReads);
+			const size_t firstBlock = m_image->FindBlock(begin);
+			const size_t lastBlock  = m_image->FindBlock(end - 1);
+
+			// Optionally extend a sequential read with up to 4 contiguous read-ahead blocks
+			// piggybacked onto the same physical transfer, avoiding extra seeks on external HDDs.
+			size_t aheadEndBlock = lastBlock;
+			if (sequential && end < fileEnd &&
+			    m_activeDemandReads.load(std::memory_order_relaxed) <= 2u) {
+				constexpr size_t kOpportunisticAheadBlocks = 4;
+				int64_t aheadPos = m_image->GetBlock(lastBlock).logical +
+				                   m_image->GetBlock(lastBlock).uncompressed;
+				size_t added = 0;
+				while (added < kOpportunisticAheadBlocks && aheadPos < fileEnd) {
+					const size_t nextIdx = m_image->FindBlock(aheadPos);
+					if (nextIdx != aheadEndBlock + 1) {
+						break;
+					}
+					aheadEndBlock = nextIdx;
+					aheadPos      = m_image->GetBlock(nextIdx).logical +
+					                m_image->GetBlock(nextIdx).uncompressed;
+					++added;
+				}
+			}
+
+			// Group uncached non-sparse blocks in [firstBlock..aheadEndBlock] into contiguous
+			// on-disk runs so multi-block demand reads and piggybacked read-ahead complete in
+			// one physical OS transfer.
+			struct Run {
+				int64_t             onDiskStart = 0;
+				int64_t             onDiskEnd   = 0;
+				bool                hasDemand   = false;
+				std::vector<size_t> blocks;
+			};
+			std::vector<Run> runs;
+			constexpr int64_t kMaxGapBytes       = 32 * 1024;
+			constexpr int64_t kMaxBulkReadBytes  = 4 * 1024 * 1024;
+			bool              addedSpecOnlyRun   = false;
+			for (size_t b = firstBlock; b <= aheadEndBlock; ++b) {
+				const PkgBlockKey key {m_packageId, static_cast<uint64_t>(b)};
+				if (m_blockCache && m_blockCache->IsResidentOrInFlight(key)) {
+					continue;
+				}
+				const auto& blk = m_image->GetBlock(b);
+				if (blk.compressed == 0) {
+					continue;
+				}
+				const bool    isDemand = b <= lastBlock;
+				const int64_t blkStart = blk.onDisk;
+				const int64_t blkEnd   = blk.onDisk + static_cast<int64_t>(blk.compressed);
+				if (!runs.empty()) {
+					auto& prev = runs.back();
+					if (blkStart >= prev.onDiskEnd && (blkStart - prev.onDiskEnd) <= kMaxGapBytes &&
+					    (blkEnd - prev.onDiskStart) <= kMaxBulkReadBytes) {
+						prev.onDiskEnd = blkEnd;
+						prev.hasDemand = prev.hasDemand || isDemand;
+						prev.blocks.push_back(b);
+						continue;
+					}
+				}
+				if (!isDemand) {
+					if (addedSpecOnlyRun) {
+						break;
+					}
+					addedSpecOnlyRun = true;
+				}
+				Run run;
+				run.onDiskStart = blkStart;
+				run.onDiskEnd   = blkEnd;
+				run.hasDemand   = isDemand;
+				run.blocks.push_back(b);
+				runs.push_back(std::move(run));
+			}
+
+			std::unordered_map<size_t, std::shared_ptr<const std::vector<uint8_t>>> predecoded;
+			for (const auto& run: runs) {
+				if (run.blocks.empty()) {
+					continue;
+				}
+				const uint64_t spanSize = static_cast<uint64_t>(run.onDiskEnd - run.onDiskStart);
+				auto rawBuf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(spanSize));
+				try {
+					m_image->ReadRawAt(rawBuf->data(), spanSize, run.onDiskStart);
+				} catch (...) {
+					if (run.hasDemand) {
+						throw;
+					}
+					continue;
+				}
+				for (const size_t b: run.blocks) {
+					const auto&  blk         = m_image->GetBlock(b);
+					const size_t sliceOffset = static_cast<size_t>(blk.onDisk - run.onDiskStart);
+					if (b <= lastBlock) {
+						predecoded[b] = GetBlockWithPayload(
+						    b, std::span<const uint8_t>(rawBuf->data() + sliceOffset, blk.compressed),
+						    true, false);
+					} else {
+						SchedulePrefetch(PrefetchItem {b, rawBuf, sliceOffset, blk.compressed});
+					}
+				}
+			}
+
 			while (position < end) {
 				const size_t   index  = m_image->FindBlock(position);
 				const auto&    block  = m_image->GetBlock(index);
@@ -337,36 +465,12 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 				const uint64_t length = std::min<uint64_t>(
 				    static_cast<uint64_t>(block.uncompressed - within),
 				    static_cast<uint64_t>(end - position));
-				auto decoded = GetBlock(index);
+				auto it      = predecoded.find(index);
+				auto decoded = it != predecoded.end() ? it->second : GetBlock(index);
 				std::memcpy(out + done, decoded->data() + within, static_cast<size_t>(length));
 				done += length;
 				position += static_cast<int64_t>(length);
 			}
-		}
-
-		// Read-ahead is speculative and asynchronous: scheduling never blocks the
-		// caller or turns a completed demand read into an error.
-		try {
-			bool sequential = false;
-			{
-				std::lock_guard lock(m_readAheadMutex);
-				auto            it = m_cursors.find(id);
-				sequential = it != m_cursors.end() && it->second == static_cast<uint64_t>(begin);
-				m_cursors[id] = static_cast<uint64_t>(end);
-			}
-			if (sequential && position < fileEnd &&
-			    m_activeDemandReads.load(std::memory_order_relaxed) < 2u) {
-				constexpr int kReadAheadBlocks = 2;
-				int           scheduled        = 0;
-				int64_t       ahead            = position;
-				while (scheduled < kReadAheadBlocks && ahead < fileEnd) {
-					const size_t index = m_image->FindBlock(ahead);
-					SchedulePrefetch(index);
-					ahead = m_image->GetBlock(index).logical + m_image->GetBlock(index).uncompressed;
-					++scheduled;
-				}
-			}
-		} catch (const std::exception&) {
 		}
 	} catch (const PkgException& e) {
 		SetError(e.what());

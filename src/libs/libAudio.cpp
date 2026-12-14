@@ -288,18 +288,14 @@ LIB_NAME("AudioIn", "AudioIn");
 
 namespace AudioIn = Audio::AudioIn;
 
-static int32_t KYTY_SYSV_ABI AudioInStubOk() {
-	PRINT_NAME();
-	return OK;
-}
-
 LIB_DEFINE(InitAudio_1_AudioIn) {
 	LIB_FUNC("5NE8Sjc7VC8", AudioIn::AudioInOpen);
 	LIB_FUNC("nya-R5gDYhM", AudioIn::AudioInHqOpen);
+	LIB_FUNC("3YQ1qY5ePUk", AudioIn::AudioInAsyncOpen);
 	LIB_FUNC("Jh6WbHhnI68", AudioIn::AudioInClose);
 	LIB_FUNC("LozEOU8+anM", AudioIn::AudioInInput);
 	LIB_FUNC("BohEAQ7DlUE", AudioIn::AudioInGetSilentState);
-	LIB_FUNC("X+4jdIS75P0", AudioInStubOk);
+	LIB_FUNC("X+4jdIS75P0", AudioIn::AudioInGetSilentState);
 }
 
 } // namespace LibAudioIn
@@ -410,6 +406,12 @@ LIB_NAME("Ajm", "Ajm");
 
 namespace Ajm = Audio::Ajm;
 
+static int32_t KYTY_SYSV_ABI AjmWVorbisNotSupported() {
+	// Wwise akvorbishwaccelerator.prx treats non-zero as AK_Fail and falls back to software Vorbis.
+	constexpr int32_t AJM_ERROR_CODEC_NOT_SUPPORTED = static_cast<int32_t>(0x80930008u);
+	return AJM_ERROR_CODEC_NOT_SUPPORTED;
+}
+
 LIB_DEFINE(InitAudio_1_Ajm) {
 	LIB_FUNC("dl+4eHSzUu4", Ajm::AjmInitialize);
 	LIB_FUNC("Q3dyFuwGn64", Ajm::AjmModuleRegister);
@@ -444,8 +446,8 @@ LIB_DEFINE(InitAudio_1_Ajm) {
 	LIB_FUNC("Z9NVCesiP0Q", Ajm::AjmBatchJobRunSplit);
 	LIB_FUNC("1t3ixYNXyuc", Ajm::AjmDecAt9ParseConfigData);
 	LIB_FUNC("eDFeTyi+G3Y", Ajm::AjmDecMp3ParseFrame);
-	LIB_FUNC_IN("AjmWVorbis", "Z4HDpe1ZEa4", LibVoiceChat::VoiceChatStub);
-	LIB_FUNC_IN("AjmWVorbis", "oXShHcqMcX0", LibVoiceChat::VoiceChatStub);
+	LIB_FUNC_IN("AjmWVorbis", "Z4HDpe1ZEa4", AjmWVorbisNotSupported);
+	LIB_FUNC_IN("AjmWVorbis", "oXShHcqMcX0", AjmWVorbisNotSupported);
 }
 
 } // namespace LibAjm

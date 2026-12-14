@@ -1466,12 +1466,12 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	ClearBatchState();
 	auto& command = CurrentBuffer();
 	m_renderer.GetRenderExecutor().FlushMdi(command);
-	m_renderer.GetOcclusionQueries().Publish(true);
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	(void)m_renderer.GetBufferCache().StageAsyncWritebacks();
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
+	m_renderer.GetOcclusionQueries().Publish(false);
 	GetScheduler().PopPendingOperations();
 }
 

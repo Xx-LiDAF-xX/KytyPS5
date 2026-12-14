@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -84,21 +85,31 @@ private:
 	ReaderStats                    m_stats;
 
 	// Read-ahead bookkeeping: the last end offset served per archive member,
-	// plus a bounded background prefetch worker that yields when multiple
-	// demand reads are actively competing for slower external storage.
+	// plus a bounded background prefetch worker that decodes piggybacked raw
+	// slices in RAM without additional disk seeks (and yields disk-backed
+	// prefetch when multiple demand reads compete on slower external storage).
+	struct PrefetchItem {
+		size_t                                      index = 0;
+		std::shared_ptr<const std::vector<uint8_t>> rawBuffer;
+		size_t                                      sliceOffset = 0;
+		uint32_t                                    sliceSize   = 0;
+	};
+
 	std::mutex                             m_readAheadMutex;
 	std::condition_variable                m_prefetchCv;
 	std::unordered_map<uint64_t, uint64_t> m_cursors;
-	std::deque<size_t>                     m_prefetchQueue;
+	std::deque<PrefetchItem>               m_prefetchQueue;
 	bool                                   m_stopPrefetch = false;
 	std::atomic<uint32_t>                  m_activeDemandReads {0};
 	std::thread                            m_prefetchWorker;
 
 	std::shared_ptr<const std::vector<uint8_t>> GetBlock(size_t index, bool readAhead = false);
-	void                                        SchedulePrefetch(size_t index);
-	void                                        PrefetchLoop();
-	void                                        Prefetch(size_t index);
-	void                                        PrintStats() const;
+	std::shared_ptr<const std::vector<uint8_t>> GetBlockWithPayload(
+	    size_t index, std::span<const uint8_t> preloadedPayload, bool hasPreloaded,
+	    bool readAhead = false);
+	void SchedulePrefetch(PrefetchItem item);
+	void PrefetchLoop();
+	void PrintStats() const;
 };
 
 } // namespace Common::Pkg

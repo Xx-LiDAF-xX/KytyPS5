@@ -3374,6 +3374,82 @@ int main(int argc, char** argv) {
   TestSaveTruncate();
   TestSaveWritev();
   TestAioBatches();
+  {
+    // Verify KernelAio does not steal unpolled COMPLETED IDs on wraparound and
+    // preserves concurrent KernelPread + KernelRead cursor independence.
+    Loader::SymbolDatabase symbols;
+    Libs::InitLibKernel_1(&symbols);
+    const auto find = [&](const char *nid) {
+      const auto *symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+      Check(symbol != nullptr, "AIO wraparound exports resolve");
+      return symbol->vaddr;
+    };
+    struct AioResult { int64_t return_value; uint32_t state; };
+    struct AioRequest {
+      int64_t offset;
+      size_t size;
+      void *buffer;
+      AioResult *result;
+      int32_t fd;
+    };
+    using Submit = int (KYTY_SYSV_ABI *)(AioRequest *, int32_t, int32_t, int32_t *);
+    using Wait   = int (KYTY_SYSV_ABI *)(int32_t, int32_t *, uint32_t *);
+    using Erase  = int (KYTY_SYSV_ABI *)(int32_t, int32_t *);
+    const auto submit    = reinterpret_cast<Submit>(find("HgX7+AORI58"));
+    const auto wait_one  = reinterpret_cast<Wait>(find("KOF-oJbQVvc"));
+    const auto erase_one = reinterpret_cast<Erase>(find("5TgME6AYty4"));
+
+    const int fd = FileSystem::KernelOpen("/savedata0/aio_wrap.dat", 0x602, 0777);
+    Check(fd >= 3, "open aio_wrap fixture");
+    std::vector<uint8_t> data(4096);
+    for (size_t i = 0; i < data.size(); ++i) {
+      data[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xffu);
+    }
+    Check(FileSystem::KernelWrite(fd, data.data(), data.size()) == static_cast<int64_t>(data.size()),
+          "write aio_wrap fixture");
+    Check(FileSystem::KernelLseek(fd, 0, 0) == 0, "rewind aio_wrap fixture");
+
+    // Concurrent KernelPread must not perturb sequential KernelRead cursor.
+    std::array<uint8_t, 16> seq_a {};
+    std::array<uint8_t, 16> pread_b {};
+    std::array<uint8_t, 16> seq_c {};
+    Check(FileSystem::KernelRead(fd, seq_a.data(), seq_a.size()) == 16, "seq read A");
+    Check(FileSystem::KernelPread(fd, pread_b.data(), pread_b.size(), 1024) == 16, "pread B");
+    Check(FileSystem::KernelRead(fd, seq_c.data(), seq_c.size()) == 16, "seq read C");
+    Check(std::memcmp(seq_a.data(), data.data(), 16) == 0 &&
+              std::memcmp(pread_b.data(), data.data() + 1024, 16) == 0 &&
+              std::memcmp(seq_c.data(), data.data() + 16, 16) == 0,
+          "KernelPread preserved sequential cursor");
+
+    // Fill all 511 AIO IDs without polling; the 512th must return EAGAIN rather than
+    // stealing an unnotified COMPLETED slot.
+    constexpr size_t kMaxSlots = 511;
+    std::vector<int32_t>   ids(kMaxSlots, 0);
+    std::vector<AioResult> results(kMaxSlots);
+    std::array<uint8_t, 8> sink {};
+    for (size_t i = 0; i < kMaxSlots; ++i) {
+      AioRequest req {0, sink.size(), sink.data(), &results[i], fd};
+      Check(submit(&req, 1, 3, &ids[i]) == OK && ids[i] > 0, "allocate unpolled AIO slot");
+    }
+    AioResult  extra_res {};
+    AioRequest extra_req {0, sink.size(), sink.data(), &extra_res, fd};
+    int32_t    extra_id = -1;
+    Check(submit(&extra_req, 1, 3, &extra_id) == Libs::LibKernel::KERNEL_ERROR_EAGAIN,
+          "AIO allocator refused to steal unpolled COMPLETED IDs");
+    for (int32_t id: ids) {
+      int32_t st = 0;
+      int32_t dr = 0;
+      Check(wait_one(id, &st, nullptr) == OK && st == 3, "wait unpolled AIO slot");
+      Check(erase_one(id, &dr) == OK && dr == OK, "delete AIO slot");
+    }
+    Check(submit(&extra_req, 1, 3, &extra_id) == OK && extra_id > 0,
+          "AIO slot allocation recovered after delete");
+    int32_t extra_st = 0;
+    int32_t extra_dr = 0;
+    Check(wait_one(extra_id, &extra_st, nullptr) == OK && extra_st == 3, "wait recovered AIO");
+    Check(erase_one(extra_id, &extra_dr) == OK && extra_dr == OK, "delete recovered AIO");
+    Check(FileSystem::KernelClose(fd) == OK, "close aio_wrap fixture");
+  }
   CheckSaveRename(temporary.Path(), "first-save");
   CheckSaveRename(temporary.Path(), "replacement-save");
   TestPosixRename(temporary.Path());
