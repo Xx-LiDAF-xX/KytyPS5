@@ -371,9 +371,32 @@ IR::F32 Translator::ApplyF32ResultModifiers(const Decoder::Operand& operand, IR:
 		value = IR::F32(ir.Emit(IR::ValueOpcode::FPMul32, {value, IR::Value::F32(multiplier)}));
 	}
 	if (operand.clamp) {
-		value = IR::F32(ir.Emit(IR::ValueOpcode::FPSaturate32, {value}));
+		const auto saturated = IR::F32(ir.Emit(IR::ValueOpcode::FPSaturate32, {value}));
+		if (dx10_clamp) {
+			value = saturated;
+		} else {
+			const auto bits     = ir.BitCastU32(value);
+			const auto abs_bits = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x7fffffffu)));
+			const auto is_nan   = ir.UGreaterThan(abs_bits, IR::U32(IR::Value(0x7f800000u)));
+			const auto quiet_nan =
+			    ir.BitCastF32(ir.BitwiseOr(bits, IR::U32(IR::Value(0x00400000u))));
+			value = SelectF32(is_nan, quiet_nan, saturated);
+		}
 	}
 	return value;
+}
+
+IR::F32 Translator::ClampFiniteFp16Overflow(IR::F32 value) {
+	if (!fp16_overflow) {
+		return value;
+	}
+	const auto bits     = ir.BitCastU32(value);
+	const auto abs_bits = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x7fffffffu)));
+	const auto overflow = ir.LogicalAnd(ir.UGreaterThan(abs_bits, IR::U32(IR::Value(0x477fe000u))),
+	                                    ir.ULessThan(abs_bits, IR::U32(IR::Value(0x7f800000u))));
+	const auto clamped  = ir.BitCastF32(ir.BitwiseOr(
+        ir.BitwiseAnd(bits, IR::U32(IR::Value(0x80000000u))), IR::U32(IR::Value(0x477fe000u))));
+	return SelectF32(overflow, clamped, value);
 }
 
 void Translator::WriteOperand(const Decoder::Operand& operand, IR::Value value) {
@@ -428,6 +451,8 @@ void Translator::WriteOperand(const Decoder::Operand& operand, IR::Value value) 
 }
 
 IR::U32 Translator::PackHalf2x16(IR::F32 low, IR::F32 high) {
+	low             = ClampFiniteFp16Overflow(low);
+	high            = ClampFiniteFp16Overflow(high);
 	const auto pair = ir.Emit(IR::ValueOpcode::CompositeConstructF32x2, {low, high});
 	return IR::U32(ir.Emit(IR::ValueOpcode::PackHalf2x16, {pair}));
 }
@@ -452,7 +477,7 @@ void Translator::Write16Bits(const Decoder::Operand& operand, IR::U32 value) {
 }
 
 void Translator::WriteF16(const Decoder::Operand& operand, IR::F32 value) {
-	value           = ApplyF32ResultModifiers(operand, value);
+	value           = ClampFiniteFp16Overflow(ApplyF32ResultModifiers(operand, value));
 	const auto half = IR::F16(ir.Emit(IR::ValueOpcode::ConvertF16F32, {value}));
 	const auto bits = IR::U32(ir.Emit(IR::ValueOpcode::ConvertU32U16,
 	                                  {IR::U16(ir.Emit(IR::ValueOpcode::BitCastU16F16, {half}))}));
@@ -1004,24 +1029,34 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	result.user_data_base      = options.user_data_base;
 	result.user_data_count     = options.user_data_count;
 	uint8_t float_mode;
+	bool    dx10_clamp    = true;
+	bool    fp16_overflow = false;
 	switch (options.stage) {
 		case ShaderType::Vertex:
 		case ShaderType::Local:
 		case ShaderType::TessellationControl:
 		case ShaderType::TessellationEvaluation:
 			float_mode            = options.input_info.vertex->float_mode;
+			dx10_clamp            = options.input_info.vertex->dx10_clamp;
+			fp16_overflow         = options.input_info.vertex->fp16_overflow;
 			result.scratch_dwords = options.input_info.vertex->scratch_size_dwords;
 			break;
 		case ShaderType::Mesh:
 			float_mode            = options.input_info.vertex->float_mode;
+			dx10_clamp            = options.input_info.vertex->dx10_clamp;
+			fp16_overflow         = options.input_info.vertex->fp16_overflow;
 			result.scratch_dwords = options.input_info.vertex->mesh.scratch_size_dwords;
 			break;
 		case ShaderType::Pixel:
 			float_mode            = options.input_info.pixel->float_mode;
+			dx10_clamp            = options.input_info.pixel->dx10_clamp;
+			fp16_overflow         = options.input_info.pixel->fp16_overflow;
 			result.scratch_dwords = options.input_info.pixel->scratch_size_dwords;
 			break;
 		case ShaderType::Compute:
 			float_mode            = options.input_info.compute->float_mode;
+			dx10_clamp            = options.input_info.compute->dx10_clamp;
+			fp16_overflow         = options.input_info.compute->fp16_overflow;
 			result.scratch_dwords = options.input_info.compute->scratch_size_dwords;
 			break;
 		default:
@@ -1444,7 +1479,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
-		Translator translator(result, block, vector_limit, lane_spills, float_mode);
+		Translator translator(result, block, vector_limit, lane_spills, float_mode, dx10_clamp,
+		                      fp16_overflow);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

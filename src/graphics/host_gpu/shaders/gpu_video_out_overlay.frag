@@ -4,13 +4,14 @@
 layout(location = 0) out vec4 color;
 
 vec3 LinearToPq(vec3 normalized) {
-	vec3 powered = pow(clamp(normalized, 0.0, 1.0), vec3(2610.0 / 16384.0));
+	vec3 clean = clamp(mix(normalized, vec3(0.0), isnan(normalized)), 0.0, 1.0);
+	vec3 powered = pow(clean, vec3(2610.0 / 16384.0));
 	return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * powered) /
 	               (1.0 + (2392.0 / 128.0) * powered), vec3(2523.0 / 32.0));
 }
 
 vec3 SdrToHdr10(vec3 rgb, bool source_linear) {
-	rgb = clamp(rgb, 0.0, 1.0);
+	rgb = clamp(mix(rgb, vec3(0.0), isnan(rgb)), 0.0, 1.0);
 	vec3 linear = source_linear ? rgb :
 	    mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)),
 	        greaterThan(rgb, vec3(0.04045)));
@@ -44,6 +45,7 @@ void main() {
 	const uint HDR_TARGET = 2u;
 	const uint PQ_SOURCE = 4u;
 	vec4 sampled = texture(source, uv);
+	sampled = clamp(mix(sampled, vec4(0.0), isnan(sampled)), vec4(-65504.0), vec4(65504.0));
 	if ((flags & 16u) != 0u) {
 		sampled.a = 1.0;
 	}

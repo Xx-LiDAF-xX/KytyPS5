@@ -1053,6 +1053,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    !ValidatePackedUnormSampling(program, snapshot, i)) return false;
 		}
 		if (storage) {
+			image.ufloat_storage = base.written &&
+			    (format == Prospero::BufferFormat::k11_11_10Float ||
+			     format == Prospero::BufferFormat::k10_11_11Float);
 			if (raw_sint_storage || base.atomic) {
 				image.numeric_class = Prospero::TextureNumericClass::Uint;
 			} else if (image.numeric_class == Prospero::TextureNumericClass::Sint ||
@@ -1174,6 +1177,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				image.conversion_format = image_class.conversion_format;
 				image.shader_swizzle    = image_class.shader_swizzle;
 				image.cube              = image_class.cube;
+				image.ufloat_storage    = image_class.ufloat_storage;
 			}
 			const bool same_coordinates = image.dimension == image_class.dimension &&
 			                              image.cube == image_class.cube;
@@ -1949,6 +1953,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.cube                       = source.cube;
 		image.skip_degamma               = source.skip_degamma;
 		image.heap                       = source.heap;
+		image.ufloat_storage             = source.ufloat_storage;
 		image.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < images.size(); index++) {

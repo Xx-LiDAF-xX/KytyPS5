@@ -10,8 +10,15 @@ layout(push_constant) uniform Parameters {
 	uvec4 output_channels;
 } parameters;
 
+vec4 sanitize_fetch(vec4 c) {
+	bvec4 bad = bvec4(isnan(c.x) || c.x < 0.0, isnan(c.y) || c.y < 0.0,
+	                  isnan(c.z) || c.z < 0.0, isnan(c.w) || c.w < 0.0);
+	return min(mix(c, vec4(0.0), bad), vec4(65024.0));
+}
+
 vec4 fetch_color(ivec2 coordinate) {
-	return texelFetch(source, clamp(coordinate, ivec2(0), ivec2(parameters.input_size) - 1), 0);
+	return sanitize_fetch(
+	    texelFetch(source, clamp(coordinate, ivec2(0), ivec2(parameters.input_size) - 1), 0));
 }
 
 void main() {
@@ -29,5 +36,8 @@ void main() {
 		uint selected = parameters.output_channels[channel];
 		if (selected < 4) stored[channel] = color[selected];
 	}
+	bvec3 bad = bvec3(isnan(stored.x) || stored.x < 0.0, isnan(stored.y) || stored.y < 0.0,
+	                  isnan(stored.z) || stored.z < 0.0);
+	stored.rgb = min(mix(stored.rgb, vec3(0.0), bad), vec3(65024.0, 65024.0, 64512.0));
 	imageStore(destination, ivec2(output_coordinate), stored);
 }

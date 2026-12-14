@@ -32,9 +32,10 @@ inline constexpr LaneSpills NoLaneSpills {};
 class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
-	           const LaneSpills& lane_spills, uint8_t float_mode)
+	           const LaneSpills& lane_spills, uint8_t float_mode, bool dx10_clamp = true,
+	           bool fp16_overflow = false)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      float_mode(float_mode) {}
+	      float_mode(float_mode), dx10_clamp(dx10_clamp), fp16_overflow(fp16_overflow) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
@@ -57,6 +58,7 @@ private:
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
+	IR::F32                ClampFiniteFp16Overflow(IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);
 	IR::U32                PackHalf2x16(IR::F32 low, IR::F32 high);
 	void                   Write16Bits(const Decoder::Operand& operand, IR::U32 value);
@@ -281,6 +283,8 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
+	bool              dx10_clamp;
+	bool              fp16_overflow;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

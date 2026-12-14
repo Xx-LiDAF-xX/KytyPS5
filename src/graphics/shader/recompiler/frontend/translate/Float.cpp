@@ -32,7 +32,7 @@ void Translator::PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode
 			const auto payload  = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x01ffu)));
 			const auto snan     = ir.LogicalAnd(ir.IEqual(exponent, IR::U32(IR::Value(0x7c00u))),
 			                                    ir.INotEqual(payload, IR::U32(IR::Value(0u))));
-			const auto snan_out = inst.dst.clamp
+			const auto snan_out = (inst.dst.clamp && dx10_clamp)
 			                          ? IR::U32(IR::Value(0u))
 			                          : ir.BitwiseOr(bits, IR::U32(IR::Value(0x0200u)));
 			return std::pair {snan, snan_out};
@@ -51,8 +51,16 @@ void Translator::PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode
 
 void Translator::Float16Unary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                               bool invalid_negative) {
-	const auto argument = ReadF16AsF32(inst.src0);
-	auto       result   = IR::F32(ir.Emit(opcode, {argument}));
+	auto argument = ReadF16AsF32(inst.src0);
+	if (fp16_overflow && opcode == IR::ValueOpcode::FPExp2) {
+		const auto abs_bits =
+		    ir.BitwiseAnd(ir.BitCastU32(argument), IR::U32(IR::Value(0x7fffffffu)));
+		const auto finite_large = ir.LogicalAnd(
+		    ir.ULessThan(abs_bits, IR::U32(IR::Value(0x7f800000u))),
+		    IR::U1(ir.Emit(IR::ValueOpcode::FPOrdGreaterThan32, {argument, IR::Value::F32(16.0f)})));
+		argument = SelectF32(finite_large, IR::F32(IR::Value::F32(16.0f)), argument);
+	}
+	auto result = IR::F32(ir.Emit(opcode, {argument}));
 	if (!invalid_negative) {
 		WriteF16(DestinationOperand(inst), result);
 		return;
@@ -61,7 +69,7 @@ void Translator::Float16Unary(const Decoder::Instruction& inst, IR::ValueOpcode 
 	    IR::U1(ir.Emit(IR::ValueOpcode::FPOrdLessThan32, {argument, IR::Value::F32(0.0f)}));
 	result             = ApplyF32ResultModifiers(inst.dst, result);
 	const auto bits    = PackHalf2x16(result, IR::F32(IR::Value::F32(0.0f)));
-	const auto invalid = IR::U32(IR::Value(inst.dst.clamp ? 0u : 0xfe00u));
+	const auto invalid = IR::U32(IR::Value((inst.dst.clamp && dx10_clamp) ? 0u : 0xfe00u));
 	Write16Bits(DestinationOperand(inst), ir.Select(negative, invalid, bits));
 }
 
@@ -96,7 +104,7 @@ void Translator::Float16Trig(const Decoder::Instruction& inst, IR::ValueOpcode o
 	const auto infinite = ir.IEqual(magnitude, IR::U32(IR::Value(0x7f800000u)));
 	result              = ApplyF32ResultModifiers(inst.dst, result);
 	const auto bits    = PackHalf2x16(result, IR::F32(IR::Value::F32(0.0f)));
-	const auto invalid = IR::U32(IR::Value(inst.dst.clamp ? 0u : 0xfe00u));
+	const auto invalid = IR::U32(IR::Value((inst.dst.clamp && dx10_clamp) ? 0u : 0xfe00u));
 	Write16Bits(DestinationOperand(inst), ir.Select(infinite, invalid, bits));
 }
 

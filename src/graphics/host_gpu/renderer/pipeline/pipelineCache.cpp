@@ -911,6 +911,18 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				pixel_info.target_sint_mask |= 1u << export_index;
 			}
 			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+			if (format.buffer_format == Prospero::BufferFormat::k11_11_10Float ||
+			    format.buffer_format == Prospero::BufferFormat::k10_11_11Float) {
+				pixel_info.target_ufloat_mask |= 1u << export_index;
+			} else if (format.buffer_format == Prospero::BufferFormat::k16Float ||
+			           format.buffer_format == Prospero::BufferFormat::k16_16Float ||
+			           format.buffer_format == Prospero::BufferFormat::k16_16_16_16Float) {
+				pixel_info.target_f16_float_mask |= 1u << export_index;
+				pixel_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
+			}
+			if (rt.info.channel_type == Prospero::ChannelType::kFloat && rt.info.simple_float) {
+				pixel_info.target_simple_float_mask |= 1u << export_index;
+			}
 			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
 			const auto mapping = pixel_info.target_export_mapping[export_index];
 			const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
@@ -946,6 +958,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
 			pixel_info.target_uint_mask &= ~2u;
 			pixel_info.target_sint_mask &= ~2u;
+			if ((pixel_info.target_simple_float_mask & 1u) != 0u) {
+				pixel_info.target_simple_float_mask |= 2u;
+			}
 		} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
 		           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
 		           std::all_of(std::begin(pixel_info.target_output_mode) + 1,

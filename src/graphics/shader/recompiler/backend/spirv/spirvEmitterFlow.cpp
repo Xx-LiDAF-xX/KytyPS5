@@ -602,16 +602,52 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto vector_type = MrtOutputMode(state, exp) != 0u ? MrtOutputType(state, exp.index)
 		                                                         : TypeF32Vector(state, 4);
 		auto       value       = ExportVector(ctx, data, exp, vector_type);
-		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
-		    exp.index == 0 && vector_type == TypeF32Vector(state, 4) &&
+		const auto sanitize_f32_scalar = [&](uint32_t scalar, uint32_t max_finite_bits) {
+			const auto bits     = EmitBitcastF32ToU32(state, scalar);
+			const auto abs_bits = EmitAndConstant(state, bits, 0x7fffffffu);
+			const auto is_nan =
+			    EmitCompareU32Constant(state, spv::OpUGreaterThan, abs_bits, 0x7f800000u);
+			const auto over_max =
+			    EmitCompareU32Constant(state, spv::OpUGreaterThan, abs_bits, max_finite_bits);
+			const auto clamped_bits = EmitOrU32(state, EmitAndConstant(state, bits, 0x80000000u),
+			                                    ConstantU32(state, max_finite_bits));
+			const auto finite_bits = Select(state, TypeU32(state), over_max, clamped_bits, bits);
+			const auto clean_bits =
+			    Select(state, TypeU32(state), is_nan, ConstantU32(state, 0u), finite_bits);
+			return EmitBitcastU32ToF32(state, clean_bits);
+		};
+		const bool pixel_f32_mrt = state.program.stage == ShaderType::Pixel &&
+		                           exp.kind == IR::ExportTargetKind::Mrt && exp.index < 8u &&
+		                           vector_type == TypeF32Vector(state, 4);
+		const uint8_t export_bit = pixel_f32_mrt ? static_cast<uint8_t>(1u << exp.index) : 0u;
+		const bool    simple_float =
+		    pixel_f32_mrt && (state.input_info.pixel->target_simple_float_mask & export_bit) != 0u;
+		const bool ufloat_target =
+		    pixel_f32_mrt && (state.input_info.pixel->target_ufloat_mask & export_bit) != 0u;
+		const bool f16_target =
+		    pixel_f32_mrt && (state.input_info.pixel->target_f16_float_mask & export_bit) != 0u;
+		const bool f16_rtz =
+		    f16_target && (state.input_info.pixel->target_round_mode & export_bit) != 0u &&
+		    !exp.compr;
+		if (pixel_f32_mrt && exp.index == 0 &&
 		    state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {
 			// Broadcast logical alpha before swizzling the primary output.
 			const auto blend_output =
 			    OutputVariableForExport(state, {.kind = IR::ExportTargetKind::Mrt, .index = 1});
 			if (blend_output != 0) {
+				auto alpha_source = value;
+				if (simple_float) {
+					const auto raw_alpha = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), raw_alpha,
+					                          value, 3u);
+					const auto clean_alpha = sanitize_f32_scalar(raw_alpha, 0x7f7fffffu);
+					alpha_source           = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeInsert, vector_type, alpha_source,
+					                          clean_alpha, value, 3u);
+				}
 				auto alpha = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpVectorShuffle, vector_type, alpha, value, value,
-				                          3u, 3u, 3u, 3u);
+				state.builder.AddFunction(spv::OpVectorShuffle, vector_type, alpha, alpha_source,
+				                          alpha_source, 3u, 3u, 3u, 3u);
 				uint32_t alpha_factor = 0;
 				switch (state.input_info.pixel->alpha_blend_source) {
 					case ShaderAlphaBlendSource::SourceAlphaOne:
@@ -645,6 +681,47 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                          mapping.Map(0), mapping.Map(1), mapping.Map(2),
 				                          mapping.Map(3));
 				value = mapped;
+			}
+			if (ufloat_target || f16_rtz || simple_float) {
+				uint32_t components[4];
+				for (uint32_t component = 0; component < 4u; component++) {
+					const auto scalar = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), scalar,
+					                          value, component);
+					if (ufloat_target) {
+						if (component < 3u) {
+							components[component] = EmitSanitizeUFloatBitsToF32(
+							    state, EmitBitcastF32ToU32(state, scalar), 32u,
+							    component < 2u ? 11u : 10u, simple_float);
+						} else {
+							components[component] =
+							    simple_float ? sanitize_f32_scalar(scalar, 0x7f7fffffu) : scalar;
+						}
+					} else if (f16_rtz) {
+						auto half = EmitF32BitsToF16RtzBits(state, EmitBitcastF32ToU32(state, scalar));
+						if (simple_float) {
+							const auto abs_half = EmitAndConstant(state, half, 0x7fffu);
+							const auto is_nan = EmitCompareU32Constant(state, spv::OpUGreaterThan,
+							                                           abs_half, 0x7c00u);
+							const auto is_inf =
+							    EmitCompareU32Constant(state, spv::OpIEqual, abs_half, 0x7c00u);
+							const auto clamped =
+							    EmitOrU32(state, EmitAndConstant(state, half, 0x8000u),
+							              ConstantU32(state, 0x7bffu));
+							half = Select(state, TypeU32(state), is_inf, clamped, half);
+							half = Select(state, TypeU32(state), is_nan, ConstantU32(state, 0u), half);
+						}
+						components[component] = EmitF16BitsToF32(state, half);
+					} else {
+						components[component] =
+						    sanitize_f32_scalar(scalar, f16_target ? 0x477fe000u : 0x7f7fffffu);
+					}
+				}
+				const auto sanitized = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, vector_type, sanitized,
+				                          components[0], components[1], components[2],
+				                          components[3]);
+				value = sanitized;
 			}
 			if ((state.input_info.pixel->target_packed_unorm_mask & (1u << exp.index)) != 0u) {
 				if (exp.compr || MrtOutputMode(state, exp) != 9u ||

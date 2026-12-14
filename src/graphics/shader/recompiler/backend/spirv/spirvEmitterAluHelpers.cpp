@@ -172,11 +172,11 @@ uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signe
 	if (!preserve_signed_zero) {
 		return fract;
 	}
-	const auto abs_bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
-	                             Unary(state, spv::OpBitcast, TypeU32(state), src),
-	                             ConstantU32(state, 0x7fffffffu));
+	const auto shifted = Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
+	                            Unary(state, spv::OpBitcast, TypeU32(state), src),
+	                            ConstantU32(state, 1u));
 	return Select(state, TypeF32(state),
-	              Binary(state, spv::OpIEqual, TypeBool(state), abs_bits, ConstantU32(state, 0)),
+	              Binary(state, spv::OpIEqual, TypeBool(state), shifted, ConstantU32(state, 0)),
 	              src, fract);
 }
 
@@ -187,6 +187,23 @@ uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits) {
 	                          GLSLstd450UnpackHalf2x16, bits);
 	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), ret, unpacked, 0);
 	return ret;
+}
+
+uint32_t EmitSanitizeUFloatBitsToF32(EmitterState& state, uint32_t raw_bits, uint32_t data_bits,
+                                     uint32_t component_bits, bool clamp_inf) {
+	auto half = data_bits == 16u ? EmitAndConstant(state, raw_bits, 0xffffu)
+	                             : EmitF32BitsToF16RtzBits(state, raw_bits);
+	if (clamp_inf) {
+		half = Select(state, TypeU32(state),
+		              EmitCompareU32Constant(state, spv::OpIEqual, half, 0x7c00u),
+		              ConstantU32(state, 0x7bffu), half);
+	}
+	const auto truncated = EmitAndConstant(state, half, ~((1u << (15u - component_bits)) - 1u));
+	const auto valid =
+	    Select(state, TypeU32(state),
+	           EmitCompareU32Constant(state, spv::OpUGreaterThan, half, 0x7c00u),
+	           ConstantU32(state, 0u), truncated);
+	return EmitF16BitsToF32(state, valid);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

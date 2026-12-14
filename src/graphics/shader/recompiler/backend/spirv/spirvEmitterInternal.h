@@ -513,6 +513,30 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);
 
+// Resolves the FLOAT_MODE of the stage currently being emitted. The union member always matches
+// the program stage (the same assumption the frontend and ShaderWorkgroupInput rely on); the
+// default arm covers mesh/tessellation/local programs, which carry vertex input info.
+inline uint8_t ShaderStageFloatMode(const EmitterState& state) {
+	switch (state.program.stage) {
+		case ShaderType::Compute:
+			return state.input_info.compute->float_mode;
+		case ShaderType::Pixel:
+			return state.input_info.pixel->float_mode;
+		default:
+			return state.input_info.vertex != nullptr ? state.input_info.vertex->float_mode
+			                                          : static_cast<uint8_t>(0xc0u);
+	}
+}
+
+// Flushes FP32 input denormals only when the stage's FLOAT_MODE requests flushing; modes that
+// preserve denorms (bit 4 set) must keep them, otherwise rcp/rsq of a denormal input becomes
+// infinite brightness that bloom/HDR passes amplify into a screen-wide flash.
+inline uint32_t EmitFlushF32DenormsForMode(EmitterState& state, uint32_t value) {
+	return ShaderFlushF32Inputs(ShaderStageFloatMode(state))
+	       ? EmitFlushF32DenormToSignedZero(state, value)
+	       : value;
+}
+
 uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signed_zero);
 
 inline constexpr auto EmitFNegateValue = EmitNative<spv::OpFNegate, IR::Type::F32, uint32_t>;
@@ -521,6 +545,8 @@ inline constexpr auto EmitFAbsValue = EmitGlsl<GLSLstd450FAbs, IR::Type::F32, ui
 
 uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits);
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
+uint32_t EmitSanitizeUFloatBitsToF32(EmitterState& state, uint32_t raw_bits, uint32_t data_bits,
+                                     uint32_t component_bits, bool clamp_inf = false);
 
 void EmitProgram(EmitterState& state);
 

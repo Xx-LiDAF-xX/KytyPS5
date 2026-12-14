@@ -82,10 +82,7 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 template <typename ZeroValueFn>
 uint32_t EmitDomainGuardedUnaryF32(EmitterState& state, uint32_t arg0, GLSLstd450 op,
                                    ZeroValueFn&& zero_value) {
-	const auto source = EmitFlushF32DenormToSignedZero(state, arg0);
-	if (state.profile.relaxed_float) {
-		return EmitExt(state, TypeF32(state), op, {source});
-	}
+	const auto source = EmitFlushF32DenormsForMode(state, arg0);
 	const auto zero     = ConstantF32(state, 0);
 	const auto positive = Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), source, zero);
 	const auto safe     = Select(state, TypeF32(state), positive, source,
@@ -196,14 +193,14 @@ uint32_t EmitConvertF32F64(EmitterState& state, uint32_t arg0) {
 	           EmitCompareU32Constant(state, spv::OpULessThan, exponent, 0x7ff00000u));
 	const auto clamped = EmitOrU32(state, EmitAndConstant(state, source, 0x80000000u),
 	                               ConstantU32(state, 0x7f7fffffu));
-	return EmitFlushF32DenormToSignedZero(
+	return EmitFlushF32DenormsForMode(
 	    state, Select(state, TypeF32(state), overflow,
 	                  Unary(state, spv::OpBitcast, TypeF32(state), clamped), converted));
 }
 
 uint32_t EmitConvertF64F32(EmitterState& state, uint32_t arg0) {
 	return EmitNative<spv::OpFConvert, IR::Type::F64>(state,
-	                                                  EmitFlushF32DenormToSignedZero(state, arg0));
+	                                                  EmitFlushF32DenormsForMode(state, arg0));
 }
 
 uint32_t EmitCompositeConstructU64(ValueEmitContext& ctx, uint32_t arg0, IR::Value arg1) {
@@ -299,7 +296,7 @@ uint32_t EmitFPMaxTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint3
 }
 
 uint32_t EmitFPRecip32(EmitterState& state, uint32_t arg0) {
-	const auto source = EmitFlushF32DenormToSignedZero(state, arg0);
+	const auto source = EmitFlushF32DenormsForMode(state, arg0);
 	return Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), source);
 }
 
@@ -343,16 +340,31 @@ uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 	return EmitExt(state, TypeF32(state), GLSLstd450Ldexp, {arg0, exponent});
 }
 
-uint32_t EmitFPSin(EmitterState& state, uint32_t arg0) {
-	auto source = EmitTrigCycleF32(state, arg0, !state.profile.relaxed_float);
+static uint32_t EmitTrigF32(EmitterState& state, uint32_t arg0, GLSLstd450 op,
+                            bool preserve_signed_zero) {
+	const auto bits    = EmitBitcastF32ToU32(state, arg0);
+	const auto shifted = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), bits,
+	                            ConstantU32(state, 1u));
+	const auto non_finite =
+	    EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, shifted, 0xff000000u);
+	const auto is_nan = EmitCompareU32Constant(state, spv::OpUGreaterThan, shifted, 0xff000000u);
+	const auto safe_src = Select(state, TypeF32(state), non_finite, ConstantF32(state, 0u), arg0);
+	auto       source   = EmitTrigCycleF32(state, safe_src, preserve_signed_zero);
 	source = Binary(state, spv::OpFMul, TypeF32(state), source, ConstantF32(state, 0x40c90fdbu));
-	return EmitExt(state, TypeF32(state), GLSLstd450Sin, {source});
+	const auto trig = EmitExt(state, TypeF32(state), op, {source});
+	const auto non_finite_bits =
+	    Select(state, TypeU32(state), is_nan,
+	           EmitOrU32(state, bits, ConstantU32(state, 0x00400000u)), ConstantU32(state, 0x7fc00000u));
+	return Select(state, TypeF32(state), non_finite, EmitBitcastU32ToF32(state, non_finite_bits),
+	              trig);
+}
+
+uint32_t EmitFPSin(EmitterState& state, uint32_t arg0) {
+	return EmitTrigF32(state, arg0, GLSLstd450Sin, !state.profile.relaxed_float);
 }
 
 uint32_t EmitFPCos(EmitterState& state, uint32_t arg0) {
-	auto source = EmitTrigCycleF32(state, arg0, false);
-	source = Binary(state, spv::OpFMul, TypeF32(state), source, ConstantF32(state, 0x40c90fdbu));
-	return EmitExt(state, TypeF32(state), GLSLstd450Cos, {source});
+	return EmitTrigF32(state, arg0, GLSLstd450Cos, false);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

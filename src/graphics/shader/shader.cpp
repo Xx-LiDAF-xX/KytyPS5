@@ -351,6 +351,8 @@ static void ShaderGetStaticInputInfoPS(
 	KYTY_PROFILER_FUNCTION();
 
 	ps_info.float_mode          = regs.ps_regs.rsrc1.float_mode;
+	ps_info.dx10_clamp          = regs.ps_regs.rsrc1.dx10_clamp;
+	ps_info.fp16_overflow       = regs.ps_regs.rsrc1.fp16_overflow;
 	ps_info.scratch_size_dwords = data.scratch_size_dwords;
 	ps_info.lds_size_dwords     = static_cast<uint32_t>(regs.ps_regs.rsrc2.extra_lds_size) * 128u;
 
@@ -418,6 +420,8 @@ static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
 	info.lds_size_dwords     = static_cast<uint32_t>(regs.cs_regs.lds_size) * 128u;
 	info.scratch_size_dwords = data.scratch_size_dwords;
 	info.float_mode          = regs.cs_regs.float_mode;
+	info.dx10_clamp          = regs.cs_regs.dx10_clamp;
+	info.fp16_overflow       = regs.cs_regs.fp16_overflow;
 	info.group_id[0]         = regs.cs_regs.tgid_x_en != 0;
 	info.group_id[1]         = regs.cs_regs.tgid_y_en != 0;
 	info.group_id[2]         = regs.cs_regs.tgid_z_en != 0;
@@ -453,7 +457,9 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	key.push_back(static_cast<uint32_t>(info.fetch_attrib_reg));
 	key.push_back(static_cast<uint32_t>(info.fetch_buffer_reg));
 	key.push_back(info.resources_num);
-	key.push_back(info.wave_size | (uint32_t {ShaderFlushF16Inputs(info.float_mode)} << 8u));
+	key.push_back(info.wave_size | (uint32_t {ShaderFlushF16Inputs(info.float_mode)} << 8u) |
+	              (uint32_t {ShaderFlushF32Inputs(info.float_mode)} << 9u) |
+	              (uint32_t {info.dx10_clamp} << 10u) | (uint32_t {info.fp16_overflow} << 11u));
 	key.push_back(info.scratch_size_dwords);
 	key.push_back(info.lds_size_dwords);
 	key.push_back(info.pa_cl_vs_out_cntl);
@@ -522,7 +528,9 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(info.scratch_size_dwords);
 	key.push_back(info.lds_size_dwords);
 	key.push_back(info.input_num);
-	key.push_back(info.wave_size | (uint32_t {ShaderFlushF16Inputs(info.float_mode)} << 8u));
+	key.push_back(info.wave_size | (uint32_t {ShaderFlushF16Inputs(info.float_mode)} << 8u) |
+	              (uint32_t {ShaderFlushF32Inputs(info.float_mode)} << 9u) |
+	              (uint32_t {info.dx10_clamp} << 10u) | (uint32_t {info.fp16_overflow} << 11u));
 	key.push_back(info.ps_system_input_base);
 	key.push_back(info.custom_interpolation_mask);
 	key.push_back(info.ps_perspective_center_vgpr);
@@ -547,6 +555,8 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(info.target_packed_unorm_mask | (uint32_t {info.target_round_mode} << 8u) |
 	              (uint32_t {info.target_uint_mask} << 16u) |
 	              (uint32_t {info.target_sint_mask} << 24u));
+	key.push_back(info.target_ufloat_mask | (uint32_t {info.target_f16_float_mask} << 8u) |
+	              (uint32_t {info.target_simple_float_mask} << 16u));
 	const auto mask = info.target_shader_mask;
 	key.push_back((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u);
 	for (uint32_t base = 0; base < info.target_export_mapping.size(); base += 4u) {
@@ -564,7 +574,8 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_t>& key) {
 	key.clear();
 	key.push_back(info.workgroup_register);
-	key.push_back(info.wave_size | (static_cast<uint32_t>(info.float_mode) << 8u));
+	key.push_back(info.wave_size | (static_cast<uint32_t>(info.float_mode) << 8u) |
+	              (uint32_t {info.dx10_clamp} << 16u) | (uint32_t {info.fp16_overflow} << 17u));
 	key.push_back(info.host_subgroup_size);
 	key.push_back(info.thread_ids_num);
 	key.push_back(info.lds_size_dwords);
@@ -589,7 +600,9 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	    regs.es_regs.data_addr, hash,
 	    std::span<const uint32_t>(regs.gs_user_sgpr.value, regs.gs_regs.rsrc2.user_sgpr), data,
 	    merged || native_ngg ? 8u : 0u);
-	info.float_mode = regs.gs_regs.rsrc1.float_mode;
+	info.float_mode    = regs.gs_regs.rsrc1.float_mode;
+	info.dx10_clamp    = regs.gs_regs.rsrc1.dx10_clamp;
+	info.fp16_overflow = regs.gs_regs.rsrc1.fp16_overflow;
 	if (!merged && !native_ngg) {
 		if (!ShaderGetStaticVertexInputInfo(regs.es_regs.data_addr, regs.gs_user_sgpr,
 		                                    regs.gs_regs.rsrc2.user_sgpr, sh, data, info)) {
@@ -704,15 +717,21 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	}
 	// LS and HS share the HS wave; the TES runs in the GS wave.
 	input_info[0].float_mode          = regs.hs_regs.rsrc1.float_mode;
+	input_info[0].dx10_clamp          = regs.hs_regs.rsrc1.dx10_clamp;
+	input_info[0].fp16_overflow       = regs.hs_regs.rsrc1.fp16_overflow;
 	input_info[0].logical_stage       = ShaderType::Local;
 	input_info[0].wave_size           = (stages & 0x00200000u) != 0 ? 32u : 64u;
 	input_info[1].logical_stage       = ShaderType::TessellationControl;
 	input_info[1].wave_size           = input_info[0].wave_size;
 	input_info[1].float_mode          = input_info[0].float_mode;
+	input_info[1].dx10_clamp          = input_info[0].dx10_clamp;
+	input_info[1].fp16_overflow       = input_info[0].fp16_overflow;
 	input_info[1].scratch_size_dwords = control.scratch_size_dwords;
 	input_info[2].logical_stage       = ShaderType::TessellationEvaluation;
 	input_info[2].wave_size           = (stages & 0x00400000u) != 0 ? 32u : 64u;
 	input_info[2].float_mode          = regs.gs_regs.rsrc1.float_mode;
+	input_info[2].dx10_clamp          = regs.gs_regs.rsrc1.dx10_clamp;
+	input_info[2].fp16_overflow       = regs.gs_regs.rsrc1.fp16_overflow;
 	input_info[2].scratch_size_dwords = evaluation.scratch_size_dwords;
 	input_info[2].pa_cl_vs_out_cntl   = sh.m_paClVsOutCntl;
 

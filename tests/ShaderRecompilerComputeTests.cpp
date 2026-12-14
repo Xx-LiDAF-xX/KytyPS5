@@ -22850,6 +22850,80 @@ public:
                   "reversed blending changed logical RGB or the separate alpha equation");
         }
       }
+      // Verify R11G11B10_FLOAT + CB_COLOR0_INFO.SIMPLE_FLOAT sanitizes overflow/NaN/Inf
+      // while preserving logical alpha for fixed-function SRC_ALPHA blending.
+      {
+        static const auto nan_zero_alpha_ps = [] {
+          std::vector<u32> code;
+          AppendVMovLiteral(&code, 0, 0x7f800000u); // +Inf
+          AppendVMovLiteral(&code, 1, 0x7fc00001u); // qNaN
+          AppendVMovLiteral(&code, 2, std::bit_cast<u32>(-5.0f));
+          AppendVMovLiteral(&code, 3, 0u); // alpha = 0.0f
+          code.push_back(EncodeExp0(0, 0xf));
+          code.push_back(EncodeExp1(0, 1, 2, 3));
+          AppendEnd(&code);
+          return code;
+        }();
+        static const auto overflow_half_alpha_ps = [] {
+          std::vector<u32> code;
+          AppendVMovLiteral(&code, 0, std::bit_cast<u32>(200000.0f));
+          AppendVMovLiteral(&code, 1, std::bit_cast<u32>(100.0f));
+          AppendVMovLiteral(&code, 2, std::bit_cast<u32>(-1.0f));
+          AppendVMovLiteral(&code, 3, std::bit_cast<u32>(0.5f));
+          code.push_back(EncodeExp0(0, 0xf));
+          code.push_back(EncodeExp1(0, 1, 2, 3));
+          AppendEnd(&code);
+          return code;
+        }();
+        auto ufloat_info = saved_target_info;
+        ufloat_info.blend_bypass = false;
+        ufloat_info.simple_float = true;
+        ufloat_info.format = Prospero::ChannelLayout::k11_11_10;
+        ufloat_info.channel_type = Prospero::ChannelType::kFloat;
+        ufloat_info.channel_order = Prospero::ChannelOrder::kStandard;
+        registers.SetColorInfo(0, ufloat_info);
+        color.export_mapping = {};
+        alpha_blend.separate_alpha_blend = false;
+        alpha_blend.color_srcblend = static_cast<uint8_t>(Prospero::BlendFactor::kSrcAlpha);
+        alpha_blend.color_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kOneMinusSrcAlpha);
+        registers.SetBlendControl(0, alpha_blend);
+        constexpr std::array<float, 4> hdr_bg{10.0f, 20.0f, 30.0f, 1.0f};
+
+        shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(nan_zero_alpha_ps.data()));
+        ShaderMapUserData(shaders.GetPs().ps_regs.data_addr,
+            {.type = Prospero::ShaderBinaryType::kPs,
+             .code_size_bytes = static_cast<uint32_t>(nan_zero_alpha_ps.size() * sizeof(u32))});
+        native_programs();
+        Require(name, "ufloat simple_float flags",
+                (pixel.target_ufloat_mask & 1u) != 0u &&
+                    (pixel.target_simple_float_mask & 1u) != 0u,
+                "k11_11_10Float SIMPLE_FLOAT flags did not reach the pixel program");
+        draw(pipeline(true, 2, 2), 3, std::bit_cast<std::array<u32, 4>>(hdr_bg));
+        const auto zero_alpha_pixels = read_color();
+        for (size_t i = 0; i < zero_alpha_pixels.size(); i += 4u) {
+          for (size_t c = 0; c < 3u; ++c) {
+            Require(name, "SIMPLE_FLOAT zero-alpha NaN/Inf blend",
+                    std::abs(std::bit_cast<float>(zero_alpha_pixels[i + c]) - hdr_bg[c]) < 0.01f,
+                    "0 * Inf/NaN corrupted HDR background under SIMPLE_FLOAT");
+          }
+        }
+
+        shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(overflow_half_alpha_ps.data()));
+        ShaderMapUserData(shaders.GetPs().ps_regs.data_addr,
+            {.type = Prospero::ShaderBinaryType::kPs,
+             .code_size_bytes = static_cast<uint32_t>(overflow_half_alpha_ps.size() * sizeof(u32))});
+        native_programs();
+        draw(pipeline(true, 2, 2), 3, std::bit_cast<std::array<u32, 4>>(hdr_bg));
+        const auto half_alpha_pixels = read_color();
+        constexpr std::array<float, 3> half_expected{32517.0f, 60.0f, 15.0f};
+        for (size_t i = 0; i < half_alpha_pixels.size(); i += 4u) {
+          for (size_t c = 0; c < 3u; ++c) {
+            Require(name, "ufloat MRT overflow clamp + alpha blend",
+                    std::abs(std::bit_cast<float>(half_alpha_pixels[i + c]) - half_expected[c]) < 1.0f,
+                    "ufloat MRT export failed to clamp overflow or dropped alpha for blending");
+          }
+        }
+      }
       shaders.SetPsShaderBase(pixel_address);
       color.export_mapping = {};
       registers.SetBlendControl(0, saved_blend);
@@ -34109,6 +34183,99 @@ TestCase RelaxedFloatNativeOps() {
   test.required_spirv = {" NMin ", " NMax "};
   // Only the exact paths emit NaN tests, FAbs and the 0x7fffffff magnitude mask.
   test.forbidden_spirv = {" OpIsNan ", " FAbs ", "%uint_2147483647"};
+  return test;
+}
+
+TestCase RelaxedFloatDomainAndTrigNonFinite() {
+  TestCase test;
+  test.name = "RelaxedFloatDomainAndTrigNonFinite";
+  test.profile = &RelaxedFloatProfile;
+  auto &code = test.code;
+  const auto load = [&](u32 vgpr, u32 bits) {
+    AppendVMovU32(&code, 30, static_cast<u32>(test.initial.size()) * 4u);
+    AppendBufferLoadDword(&code, vgpr, 30);
+    test.initial.push_back(bits);
+    test.expected.push_back(bits);
+  };
+  const auto store = [&](u32 vgpr, u32 bits) {
+    AppendStoreVgpr(&code, vgpr, static_cast<u32>(test.expected.size()));
+    test.initial.push_back(0u);
+    test.expected.push_back(bits);
+  };
+  load(0, 0u);                            // +0.0f
+  load(1, std::bit_cast<u32>(32.0f));     // specular exponent
+  load(2, 0x7f800000u);                   // +Inf
+  load(3, 0xff800000u);                   // -Inf
+  code.push_back(EncodeVop1(0x27, 10, Vgpr(0))); // V_LOG_F32(0.0f) = -Inf
+  code.push_back(EncodeVop2(0x08, 11, Vgpr(1), 10)); // 32.0f * -Inf = -Inf
+  code.push_back(EncodeVop1(0x25, 12, Vgpr(11))); // V_EXP_F32(-Inf) = 0.0f (pow(0, 32))
+  code.push_back(EncodeVop1(0x2e, 13, Vgpr(0))); // V_RSQ_F32(0.0f) = +Inf
+  code.push_back(EncodeVop1(0x35, 14, Vgpr(2))); // V_SIN_F32(+Inf) = qNaN
+  code.push_back(EncodeVop1(0x36, 15, Vgpr(3))); // V_COS_F32(-Inf) = qNaN
+  AppendVop3(&code, 0x1b5, 16, Vgpr(2), 0, 0, 0, 0, true); // V_SIN_F32(+Inf).clamp = 0.0f
+  store(10, 0xff800000u);
+  store(12, 0u);
+  store(13, 0x7f800000u);
+  store(14, 0x7fc00000u);
+  store(15, 0x7fc00000u);
+  store(16, 0u);
+  AppendEnd(&code);
+  return test;
+}
+
+TestCase Fp16OverflowClampAndDx10Clamp(bool fp16_overflow, bool dx10_clamp) {
+  TestCase test;
+  test.name = fp16_overflow ? "Fp16OverflowEnabledDx10Clamp" : "Fp16OverflowDisabledNoDx10Clamp";
+  test.has_compute_info = true;
+  test.compute_info.wave_size = 32;
+  test.compute_info.threads_num[0] = 32;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.fp16_overflow = fp16_overflow;
+  test.compute_info.dx10_clamp = dx10_clamp;
+  auto &code = test.code;
+  const auto load = [&](u32 vgpr, u32 bits) {
+    AppendVMovU32(&code, 30, static_cast<u32>(test.initial.size()) * 4u);
+    AppendBufferLoadDword(&code, vgpr, 30);
+    test.initial.push_back(bits);
+    test.expected.push_back(bits);
+  };
+  const auto store = [&](u32 vgpr, u32 bits) {
+    AppendStoreVgpr(&code, vgpr, static_cast<u32>(test.expected.size()));
+    test.initial.push_back(0u);
+    test.expected.push_back(bits);
+  };
+  // Low lane: 400.0h (0x5e40) * 200.0h (0x5a40) = 80000 (finite overflow -> 65504.0h or +Inf).
+  // High lane: +Inf (0x7c00) * 2.0h (0x4000) = +Inf in BOTH modes.
+  load(0, 0x7c005e40u);
+  load(1, 0x40005a40u);
+  AppendVop3p(&code, 0x10, 10, Vgpr(0), Vgpr(1), 0, 3u); // V_PK_MUL_F16
+  store(10, fp16_overflow ? 0x7c007bffu : 0x7c007c00u);
+
+  // V_EXP_F16(256.0h = 0x5c00) -> finite overflow clamps to 65504.0h (0x7bff); +Inf stays +Inf.
+  load(2, 0x00005c00u);
+  load(3, 0x00007c00u);
+  AppendVMovU32(&code, 11, 0u);
+  AppendVMovU32(&code, 12, 0u);
+  code.push_back(EncodeVop1(0x58, 11, Vgpr(2)));
+  code.push_back(EncodeVop1(0x58, 12, Vgpr(3)));
+  store(11, fp16_overflow ? 0x00007bffu : 0x00007c00u);
+  store(12, 0x00007c00u);
+
+  // V_CVT_F16_F32(100000.0f) -> 65504.0h (0x7bff) or +Inf (0x7c00).
+  load(4, std::bit_cast<u32>(100000.0f));
+  AppendVMovU32(&code, 13, 0u);
+  code.push_back(EncodeVop1(0x0a, 13, Vgpr(4)));
+  store(13, fp16_overflow ? 0x00007bffu : 0x00007c00u);
+
+  // V_ADD_F32.clamp(qNaN, 0.0f) -> 0.0f when DX10_CLAMP=1, qNaN when DX10_CLAMP=0.
+  // Use V_MIN_F32(result, 123.0f) so any host canonical qNaN maps deterministically to 123.0f.
+  load(5, 0x7fc00001u);
+  load(6, 0u);
+  load(7, std::bit_cast<u32>(123.0f));
+  AppendVop3(&code, 0x103, 14, Vgpr(5), Vgpr(6), 0, 0, 0, true);
+  code.push_back(EncodeVop2(0x0f, 15, Vgpr(14), 7)); // V_MIN_F32(v14, 123.0f)
+  store(15, dx10_clamp ? 0u : std::bit_cast<u32>(123.0f));
+  AppendEnd(&code);
   return test;
 }
 
@@ -49683,6 +49850,62 @@ void CheckSigned16ImageStore(VulkanHarness &vulkan) {
   std::printf("[compute] %-32s ok\n", "Signed16ImageAndBufferStore");
 }
 
+void CheckImageStoreFloat11_11_10SanitizesOverflowAndNan(VulkanHarness &vulkan) {
+  TestCase test;
+  test.name = "ImageStoreFloat11_11_10SanitizesOverflowAndNan";
+  constexpr u32 width = 4u;
+  test.user_data = MakeStorageTextureData(Prospero::BufferFormat::k11_11_10Float);
+  test.user_data[1] |= ((width - 1u) & 3u) << 30u;
+  test.user_data[2] = ((width - 1u) >> 2u);
+  test.has_user_data = test.has_compute_info = true;
+  test.image_descriptor_swizzle = DstSel(4, 5, 6, 1);
+  test.compute_info.wave_size = 32u;
+  test.compute_info.threads_num[0] = 32u;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1u;
+  test.initial.assign(4u, 0u);
+  test.expected = test.initial;
+  auto &code = test.code;
+  const auto emit_pixel = [&](u32 x, u32 r_bits, u32 g_bits, u32 b_bits) {
+    AppendVMovU32(&code, 20, x);
+    AppendVMovU32(&code, 21, 0u);
+    AppendVMovLiteral(&code, 0, r_bits);
+    AppendVMovLiteral(&code, 1, g_bits);
+    AppendVMovLiteral(&code, 2, b_bits);
+    code.push_back(EncodeMimg0(0x08, 0x7));
+    code.push_back(EncodeMimg1(0, 20));
+  };
+  // Pixel 0: finite GGX specular overflow clamps to max finite (65024, 65024, 64512) -> NOT +Inf.
+  emit_pixel(0u, std::bit_cast<u32>(200000.0f), std::bit_cast<u32>(65520.0f),
+             std::bit_cast<u32>(65024.0f));
+  // Pixel 1: negative, qNaN, sNaN -> all flush to 0.
+  emit_pixel(1u, std::bit_cast<u32>(-5.0f), 0x7fc00001u, 0x7f800001u);
+  // Pixel 2: true +Inf stays +Inf; -Inf and -0.0f flush to 0.
+  emit_pixel(2u, 0x7f800000u, 0xff800000u, 0x80000000u);
+  // Pixel 3: normal finite HDR values (1.5f, 2.0f, 4.0f).
+  emit_pixel(3u, std::bit_cast<u32>(1.5f), std::bit_cast<u32>(2.0f), std::bit_cast<u32>(4.0f));
+  AppendEnd(&code);
+  test.opcodes = {ShaderOpcode::IMAGE_STORE};
+  const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+  auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+  std::vector<u32> pixels(width, 0x13571357u);
+  auto image = vulkan.CreateImage2D(test.name, width, 1u, vk::Format::eB10G11R11UfloatPack32,
+                                    vk::ImageUsageFlagBits::eStorage, pixels, 1u,
+                                    vk::ImageLayout::eGeneral);
+  vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, &image);
+  const std::vector<u32> expected{
+      (0x3dfu << 22u) | (0x7bfu << 11u) | 0x7bfu,
+      0x00000000u,
+      0x000007c0u,
+      (0x220u << 22u) | (0x400u << 11u) | 0x3e0u,
+  };
+  CompareWords(test, "R11G11B10_FLOAT storage write RTZ clamp and NaN-to-zero", expected,
+               vulkan.ReadImage(test.name, &image));
+  vulkan.DestroyImage(&image);
+  vulkan.DestroyBuffer(&buffer);
+  std::printf("[compute] %-32s ok\n", test.name);
+}
+
 TestCase ImageStoreR32SintUsesRawUintView() {
   using O = ShaderOpcode;
 
@@ -59522,6 +59745,10 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageLoadSintUsesSignedSampledImage<true>());
     vulkan.CheckPackedTextureComponents();
     CheckSigned16ImageStore(vulkan);
+    CheckImageStoreFloat11_11_10SanitizesOverflowAndNan(vulkan);
+    RunCase(&vulkan, RelaxedFloatDomainAndTrigNonFinite());
+    RunCase(&vulkan, Fp16OverflowClampAndDx10Clamp(true, true));
+    RunCase(&vulkan, Fp16OverflowClampAndDx10Clamp(false, false));
     vulkan.CheckBgra16Readback();
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
@@ -60497,6 +60724,10 @@ int main(int argc, char **argv) {
   CheckPixelFrontFaceModes();
   CheckRectListShaders();
   CheckSigned16ImageStore(vulkan);
+  CheckImageStoreFloat11_11_10SanitizesOverflowAndNan(vulkan);
+  RunCase(&vulkan, RelaxedFloatDomainAndTrigNonFinite());
+  RunCase(&vulkan, Fp16OverflowClampAndDx10Clamp(true, true));
+  RunCase(&vulkan, Fp16OverflowClampAndDx10Clamp(false, false));
   CheckBoundedFormattedBufferCopy(vulkan);
   CheckIndirectBufferStore(vulkan);
   CheckBoundedRecordBufferAccess(vulkan);

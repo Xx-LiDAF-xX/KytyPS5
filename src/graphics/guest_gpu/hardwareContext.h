@@ -27,6 +27,7 @@ struct ColorInfo {
 	bool                    dcc_compression_enable         = false;
 	bool                    blend_clamp                    = false;
 	bool                    blend_bypass                   = false;
+	bool                    simple_float                   = false;
 	bool                    round_mode                     = false;
 	Prospero::ChannelLayout format                         = Prospero::ChannelLayout::kInvalid;
 	Prospero::ChannelType   channel_type                   = Prospero::ChannelType::kUNorm;
@@ -398,7 +399,7 @@ struct HsShaderResource1 {
 	uint8_t vgprs                     = 0;
 	uint8_t priority                  = 0;
 	uint8_t float_mode                = 0;
-	bool    dx10_clamp                = false;
+	bool    dx10_clamp                = true;
 	bool    debug_mode                = false;
 	bool    ieee_mode                 = false;
 	bool    require_forward_progress  = false;
@@ -418,7 +419,7 @@ struct PsShaderResource1 {
 	uint8_t vgprs                    = 0;
 	uint8_t priority                 = 0;
 	uint8_t float_mode               = 0;
-	bool    dx10_clamp               = false;
+	bool    dx10_clamp               = true;
 	bool    debug_mode               = false;
 	bool    ieee_mode                = false;
 	bool    cu_group_disable         = false;
@@ -450,7 +451,7 @@ struct CsStageRegisters {
 	uint8_t  vgprs                     = 0;
 	uint8_t  priority                  = 0;
 	uint8_t  float_mode                = 0;
-	bool     dx10_clamp                = false;
+	bool     dx10_clamp                = true;
 	bool     debug_mode                = false;
 	bool     ieee_mode                 = false;
 	bool     require_forward_progress  = false;
@@ -487,7 +488,7 @@ struct GsShaderResource1 {
 	uint8_t vgprs                     = 0;
 	uint8_t priority                  = 0;
 	uint8_t float_mode                = 0;
-	bool    dx10_clamp                = false;
+	bool    dx10_clamp                = true;
 	bool    debug_mode                = false;
 	bool    ieee_mode                 = false;
 	bool    cu_group_enable           = false;

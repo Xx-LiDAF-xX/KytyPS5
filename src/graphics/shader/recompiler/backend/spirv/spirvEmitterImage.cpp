@@ -269,9 +269,22 @@ uint32_t ResultVector(ValueEmitContext& ctx, uint32_t value,
 				                         high_bits, mask),
 				                  ConstantU32(ctx.state, 16u)));
 			} else {
+				const auto clamp_finite_f16 = [&](uint32_t component_value) {
+					const auto bits     = EmitBitcastF32ToU32(ctx.state, component_value);
+					const auto abs_bits = EmitAndConstant(ctx.state, bits, 0x7fffffffu);
+					const auto overflow = EmitLogicalAndBool(
+					    ctx.state,
+					    EmitCompareU32Constant(ctx.state, spv::OpUGreaterThan, abs_bits, 0x477fe000u),
+					    EmitCompareU32Constant(ctx.state, spv::OpULessThan, abs_bits, 0x7f800000u));
+					const auto clamped = EmitBitcastU32ToF32(
+					    ctx.state, EmitOrU32(ctx.state, EmitAndConstant(ctx.state, bits, 0x80000000u),
+					                         ConstantU32(ctx.state, 0x477fe000u)));
+					return Select(ctx.state, TypeF32(ctx.state), overflow, clamped, component_value);
+				};
 				const auto pair = ctx.state.builder.AllocateId();
 				ctx.state.builder.AddFunction(spv::OpCompositeConstruct,
-				                              TypeF32Vector(ctx.state, 2), pair, low, high);
+				                              TypeF32Vector(ctx.state, 2), pair,
+				                              clamp_finite_f16(low), clamp_finite_f16(high));
 				packed[word] = ctx.state.builder.AllocateId();
 				ctx.state.builder.AddFunction(spv::OpExtInst, TypeU32(ctx.state), packed[word],
 				                              GlslStd450(ctx.state), GLSLstd450PackHalf2x16, pair);
@@ -411,12 +424,15 @@ uint32_t DecodeSrgb(EmitterState& state, const IR::MemoryInfo& mem, uint32_t val
 		const auto id = ConstantF32Value(state, scalar);
 		return state.builder.Constant(spv::OpConstantComposite, type, id, id, id, id);
 	};
+	const auto base = Binary(
+	    state, spv::OpFMul, type,
+	    Binary(state, spv::OpFAdd, type, value, constant(0.055f)), constant(1.0f / 1.055f));
+	const auto safe_base = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpExtInst, type, safe_base, GlslStd450(state), GLSLstd450NMax,
+	                          base, constant(0.0f));
 	const auto curve = state.builder.AllocateId();
-	state.builder.AddFunction(
-	    spv::OpExtInst, type, curve, GlslStd450(state), GLSLstd450Pow,
-	    Binary(state, spv::OpFMul, type,
-	           Binary(state, spv::OpFAdd, type, value, constant(0.055f)), constant(1.0f / 1.055f)),
-	    constant(2.4f));
+	state.builder.AddFunction(spv::OpExtInst, type, curve, GlslStd450(state), GLSLstd450Pow,
+	                          safe_base, constant(2.4f));
 	const auto low = Binary(state, spv::OpFOrdLessThanEqual, TypeBoolVector(state, 4), value,
 	                        constant(0.04045f));
 	return Select(state, type, low,
@@ -608,6 +624,8 @@ uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t d
 	const auto swizzle = ctx.state.program.info.images[mem.resource].shader_swizzle;
 	const auto info = ImageConversionFormat(ctx.state, mem);
 	const bool converted = info.format != Prospero::BufferFormat::kInvalid;
+	const bool ufloat_storage =
+	    !converted && !integer && ctx.state.program.info.images[mem.resource].ufloat_storage;
 	const bool packed = info.packed_bitfield;
 	EXIT_IF(converted && info.type != Format::ComponentType::Sint &&
 	        (!packed || (info.type != Format::ComponentType::Uint &&
@@ -647,6 +665,13 @@ uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t d
 			    EncodePackedColorComponent(ctx.state, info, component, raw, mem.data_bits);
 			packed_value = packed_value == zero ? value
 			    : Binary(ctx.state, spv::OpBitwiseOr, TypeU32(ctx.state), packed_value, value);
+			continue;
+		}
+		if (ufloat_storage && component < 3u) {
+			values[component] =
+			    selected ? EmitSanitizeUFloatBitsToF32(ctx.state, raw, mem.data_bits,
+			                                           component < 2u ? 11u : 10u)
+			             : ConstantF32Value(ctx.state, 0.0f);
 			continue;
 		}
 		values[component] = integer ? raw
@@ -706,7 +731,8 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		return first.dimension == second.dimension && first.cube == second.cube &&
 		       IR::DescriptorBindingForImage(first) == IR::DescriptorBindingForImage(second) &&
 		       (inst.GetOpcode() != IR::ValueOpcode::ImageWrite ||
-		        first.shader_swizzle == second.shader_swizzle) &&
+		        (first.shader_swizzle == second.shader_swizzle &&
+		         first.ufloat_storage == second.ufloat_storage)) &&
 		       first.mip_count == 1u && second.mip_count == 1u;
 	};
 	// Descriptor order is unrelated to image type. Share each typed access and

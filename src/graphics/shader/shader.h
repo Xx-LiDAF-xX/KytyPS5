@@ -35,6 +35,8 @@ enum class ShaderType {
 
 // MODE bit 6 enables FP16 and FP64 input denormals independently of output flushing.
 constexpr bool ShaderFlushF16Inputs(uint8_t float_mode) { return (float_mode & 0x40u) == 0; }
+// MODE bit 4 enables FP32 input denormals; cleared bits flush them to signed zero.
+constexpr bool ShaderFlushF32Inputs(uint8_t float_mode) { return (float_mode & 0x10u) == 0; }
 
 struct ShaderModule;
 
@@ -154,6 +156,8 @@ struct ShaderVertexInputInfo {
 	int                     buffers_num         = 0;
 	uint32_t                wave_size           = 64;
 	uint8_t                 float_mode          = 0xc0;
+	bool                    dx10_clamp          = true;
+	bool                    fp16_overflow       = false;
 	uint32_t                scratch_size_dwords = 0;
 	// LDS_SIZE of the GS stage a non-NGG vertex shader runs on; usually zero.
 	uint32_t                lds_size_dwords     = 0;
@@ -173,6 +177,8 @@ struct ShaderVertexInputInfo {
 struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	bool               async_compute              = false;
 	uint8_t            float_mode                 = 0xc0;
+	bool               dx10_clamp                 = true;
+	bool               fp16_overflow              = false;
 	uint32_t           dispatch_threads_num[3]    = {0, 0, 0};
 	uint32_t           workgroup_counts[3]        = {0, 0, 0};
 	uint64_t           indirect_args_address       = 0;
@@ -193,6 +199,8 @@ struct ShaderPixelInputInfo {
 	uint32_t                                       input_num                    = 0;
 	uint32_t                                       wave_size                    = 64;
 	uint8_t                                        float_mode                   = 0xc0;
+	bool                                           dx10_clamp                   = true;
+	bool                                           fp16_overflow                = false;
 	uint32_t                                       ps_system_input_base         = 0;
 	uint32_t                                       custom_interpolation_mask    = 0;
 	uint32_t                                       ps_perspective_center_vgpr   = UINT32_MAX;
@@ -207,6 +215,10 @@ struct ShaderPixelInputInfo {
 	uint8_t                                        target_sint_mask             = 0;
 	// CB round mode per converted export: zero adds half an LSB, one truncates.
 	uint8_t                                        target_round_mode            = 0;
+	// Host eB10G11R11UfloatPack32 (k11_11_10Float / k10_11_11Float), FP16 float, and SIMPLE_FLOAT.
+	uint8_t                                        target_ufloat_mask           = 0;
+	uint8_t                                        target_f16_float_mask        = 0;
+	uint8_t                                        target_simple_float_mask     = 0;
 	uint32_t                                       scratch_size_dwords          = 0;
 	// EXTRA_LDS_SIZE: LDS reserved beyond the interpolants (VGPR spills to LDS).
 	uint32_t                                       lds_size_dwords              = 0;

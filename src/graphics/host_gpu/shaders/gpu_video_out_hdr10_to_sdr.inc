@@ -1,5 +1,5 @@
 vec3 LinearToSrgb(vec3 linear) {
-	linear = clamp(linear, 0.0, 1.0);
+	linear = clamp(mix(linear, vec3(0.0), isnan(linear)), 0.0, 1.0);
 	return mix(linear * 12.92, 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
 	           greaterThan(linear, vec3(0.0031308)));
 }
@@ -8,6 +8,7 @@ vec3 LinearToSrgb(vec3 linear) {
 // white scales to 1.0, then an extended Reinhard curve rolls off luminance above 0.75 so that
 // 10,000 nits reaches 1.0.
 vec3 Hdr10ToSdr(vec3 rgb, bool source_linear) {
+	rgb = mix(rgb, vec3(0.0), isnan(rgb));
 	vec3 nits = clamp(rgb, 0.0, 10000.0);
 	if (!source_linear) {
 		rgb = clamp(rgb, 0.0, 1.0);
